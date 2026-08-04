@@ -1,0 +1,28 @@
+#include "platform/cli.hpp"
+
+#include <catch2/catch_approx.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include <iterator>
+#include <numbers>
+
+TEST_CASE("renderer CLI parses environment and exposure controls", "[cli]") {
+    const char* arguments[] = {"arsenal", "--environment",          "studio.hdr", "--environment-intensity",
+                               "1.5",     "--environment-rotation", "90",         "--exposure-bias",
+                               "-1.25"};
+    auto options = arsenal::platform::parseCommandLine(static_cast<int>(std::size(arguments)),
+                                                       const_cast<char**>(arguments));
+    REQUIRE(options.has_value());
+    REQUIRE(options->environment.has_value());
+    CHECK(options->environment->filename() == "studio.hdr");
+    CHECK(options->environmentIntensity == 1.5F);
+    CHECK(options->environmentRotationRadians == Catch::Approx(std::numbers::pi_v<float> / 2.0F));
+    CHECK(options->exposureBiasEv == -1.25F);
+}
+
+TEST_CASE("renderer CLI rejects invalid environment controls", "[cli]") {
+    const char* arguments[] = {"arsenal", "--environment-intensity", "-1"};
+    CHECK_FALSE(arsenal::platform::parseCommandLine(static_cast<int>(std::size(arguments)),
+                                                    const_cast<char**>(arguments))
+                    .has_value());
+}

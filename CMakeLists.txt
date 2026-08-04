@@ -1,0 +1,167 @@
+cmake_minimum_required(VERSION 3.30)
+project(Arsenal VERSION 0.1.0 LANGUAGES C CXX)
+
+option(ARSENAL_BUILD_TESTS "Build CPU unit tests" ON)
+option(ARSENAL_BUILD_TOOLS "Build asset tools" ON)
+option(ARSENAL_ENABLE_VALIDATION "Request Vulkan validation layers" ON)
+option(ARSENAL_ENABLE_SANITIZERS "Enable ASan and UBSan" OFF)
+option(ARSENAL_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
+include(CompilerWarnings)
+include(Dependencies)
+include(CompileShaders)
+
+add_library(arsenal_core STATIC
+    src/renderer/descriptor_heap_allocator.cpp
+    src/renderer/dynamic_resolution.cpp
+    src/renderer/frame_pipeline.cpp
+    src/renderer/render_graph.cpp
+    src/assets/cache.cpp
+    src/assets/environment_cache.cpp
+    src/assets/page_reader.cpp
+    src/platform/file_range_reader.cpp)
+add_library(arsenal::core ALIAS arsenal_core)
+target_include_directories(arsenal_core PUBLIC include PRIVATE src)
+target_compile_features(arsenal_core PUBLIC cxx_std_23)
+target_link_libraries(arsenal_core PRIVATE arsenal_blake3 meshoptimizer)
+arsenal_set_project_warnings(arsenal_core)
+if(MSVC)
+    set_property(SOURCE src/assets/cache.cpp APPEND PROPERTY
+        COMPILE_OPTIONS $<$<CONFIG:Debug>:/O2>)
+else()
+    set_property(SOURCE src/assets/cache.cpp APPEND PROPERTY
+        COMPILE_OPTIONS $<$<CONFIG:Debug>:-O2>)
+endif()
+
+add_library(arsenal_cooker STATIC src/assets/gltf_cooker.cpp src/assets/texture_cooker.cpp)
+add_library(arsenal::cooker ALIAS arsenal_cooker)
+target_include_directories(arsenal_cooker PUBLIC include PRIVATE src)
+target_link_libraries(arsenal_cooker
+    PUBLIC arsenal::core
+    PRIVATE fastgltf::fastgltf meshoptimizer mikktspace arsenal_image_decode arsenal_bcenc)
+arsenal_set_project_warnings(arsenal_cooker)
+if(NOT MSVC)
+    # fastgltf's public templates trigger these diagnostics at instantiation sites.
+    target_compile_options(arsenal_cooker PRIVATE -Wno-float-conversion -Wno-shadow
+        $<$<CONFIG:Debug>:-O2>)
+else()
+    # Cooking is an offline data transform; keep it optimized even when the
+    # renderer is built with the dev preset.
+    target_compile_options(arsenal_cooker PRIVATE $<$<CONFIG:Debug>:/O2>)
+endif()
+
+add_library(arsenal_runtime STATIC
+    src/renderer/renderer.cpp
+    src/renderer/vulkan/vulkan_context.cpp
+    src/renderer/vulkan/vma.cpp)
+add_library(arsenal::runtime ALIAS arsenal_runtime)
+target_include_directories(arsenal_runtime PUBLIC include PRIVATE src)
+target_link_libraries(arsenal_runtime
+    PUBLIC arsenal::core
+    PRIVATE arsenal::cooker arsenal_image_decode SDL3::SDL3-static volk::volk
+            GPUOpen::VulkanMemoryAllocator spdlog::spdlog)
+target_compile_definitions(arsenal_runtime
+    PRIVATE SDL_MAIN_HANDLED VK_NO_PROTOTYPES
+    PUBLIC $<$<BOOL:${ARSENAL_ENABLE_VALIDATION}>:ARSENAL_DEFAULT_VALIDATION=1>)
+arsenal_set_project_warnings(arsenal_runtime)
+if(NOT MSVC)
+    target_compile_options(arsenal_runtime PRIVATE -Wno-missing-field-initializers)
+endif()
+
+add_executable(arsenal src/app/main.cpp src/platform/cli.cpp)
+target_include_directories(arsenal PRIVATE src)
+target_link_libraries(arsenal PRIVATE arsenal::runtime SDL3::SDL3-static spdlog::spdlog)
+arsenal_set_project_warnings(arsenal)
+
+if(ARSENAL_BUILD_TOOLS)
+    add_executable(arsenal_cook src/tools/cook_main.cpp)
+    target_link_libraries(arsenal_cook PRIVATE arsenal::cooker)
+    arsenal_set_project_warnings(arsenal_cook)
+endif()
+
+arsenal_add_slang_shader(arsenal_shader_smoke
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/smoke.slang" compute main)
+arsenal_add_slang_shader(arsenal_shader_visibility_mesh
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/visibility.slang" mesh meshMain)
+arsenal_add_slang_shader(arsenal_shader_visibility_task
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/visibility.slang" amplification taskMain)
+arsenal_add_slang_shader(arsenal_shader_visibility_fragment
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/visibility.slang" fragment fragmentMain)
+arsenal_add_slang_shader(arsenal_shader_pbr_compute
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/pbr.slang" compute main
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/proxima_ggx.slang")
+arsenal_add_slang_shader(arsenal_shader_transparent_sort
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/transparent_sort.slang" compute main)
+arsenal_add_slang_shader(arsenal_shader_forward_task
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/forward.slang" amplification taskMain
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/proxima_ggx.slang")
+arsenal_add_slang_shader(arsenal_shader_forward_mesh
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/forward.slang" mesh meshMain
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/proxima_ggx.slang")
+arsenal_add_slang_shader(arsenal_shader_forward_fragment
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/forward.slang" fragment fragmentMain
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/proxima_ggx.slang")
+arsenal_add_slang_shader(arsenal_shader_exposure_histogram
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/exposure_histogram.slang" compute main)
+arsenal_add_slang_shader(arsenal_shader_exposure_reduce
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/exposure_reduce.slang" compute main)
+arsenal_add_slang_shader(arsenal_shader_tone_map
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/tone_map.slang" compute main)
+arsenal_add_slang_shader(arsenal_shader_smaa_edges
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/smaa_edges.slang" compute main)
+arsenal_add_slang_shader(arsenal_shader_smaa_weights
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/smaa_weights.slang" compute main)
+arsenal_add_slang_shader(arsenal_shader_smaa_neighborhood
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/smaa_neighborhood.slang" compute main)
+arsenal_add_slang_shader(arsenal_shader_present_mesh
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/present.slang" mesh meshMain)
+arsenal_add_slang_shader(arsenal_shader_present_fragment
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/present.slang" fragment fragmentMain)
+
+if(TARGET arsenal_shader_smoke
+   AND TARGET arsenal_shader_visibility_mesh
+   AND TARGET arsenal_shader_visibility_task
+   AND TARGET arsenal_shader_visibility_fragment
+   AND TARGET arsenal_shader_pbr_compute
+   AND TARGET arsenal_shader_transparent_sort
+   AND TARGET arsenal_shader_forward_task
+   AND TARGET arsenal_shader_forward_mesh
+   AND TARGET arsenal_shader_forward_fragment
+   AND TARGET arsenal_shader_exposure_histogram
+   AND TARGET arsenal_shader_exposure_reduce
+   AND TARGET arsenal_shader_tone_map
+   AND TARGET arsenal_shader_smaa_edges
+   AND TARGET arsenal_shader_smaa_weights
+   AND TARGET arsenal_shader_smaa_neighborhood
+   AND TARGET arsenal_shader_present_mesh
+   AND TARGET arsenal_shader_present_fragment)
+    add_dependencies(arsenal
+        arsenal_shader_smoke
+        arsenal_shader_visibility_mesh
+        arsenal_shader_visibility_task
+        arsenal_shader_visibility_fragment)
+    add_dependencies(arsenal
+        arsenal_shader_pbr_compute
+        arsenal_shader_transparent_sort
+        arsenal_shader_forward_task
+        arsenal_shader_forward_mesh
+        arsenal_shader_forward_fragment
+        arsenal_shader_exposure_histogram
+        arsenal_shader_exposure_reduce
+        arsenal_shader_tone_map
+        arsenal_shader_smaa_edges
+        arsenal_shader_smaa_weights
+        arsenal_shader_smaa_neighborhood
+        arsenal_shader_present_mesh
+        arsenal_shader_present_fragment)
+endif()
+
+if(ARSENAL_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
+endif()

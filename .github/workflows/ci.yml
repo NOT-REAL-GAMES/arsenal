@@ -1,0 +1,89 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            name: Clang
+            cc: clang
+            cxx: clang++
+          - os: ubuntu-24.04
+            name: GCC
+            cc: gcc
+            cxx: g++
+          - os: windows-2022
+            name: clang-cl
+            cc: clang-cl
+            cxx: clang-cl
+          - os: windows-2022
+            name: MSVC
+            cc: cl
+            cxx: cl
+    name: ${{ matrix.os }} / ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    env:
+      CC: ${{ matrix.cc }}
+      CXX: ${{ matrix.cxx }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: seanmiddleditch/gha-setup-ninja@v6
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+      - name: Install shader toolchain
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes curl unzip libx11-dev libxext-dev libxrandr-dev \
+            libxcursor-dev libxi-dev libxfixes-dev libwayland-dev libxkbcommon-dev
+          bash scripts/bootstrap.sh
+          echo "$PWD/.cache/tools/slang/bin" >> "$GITHUB_PATH"
+      - name: Install shader toolchain
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./scripts/bootstrap.ps1
+          "$PWD/.cache/tools/slang/bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+      - name: Configure
+        run: cmake --preset ci
+      - name: Build
+        run: cmake --build --preset ci
+      - name: Test
+        run: ctest --preset ci --output-on-failure
+
+  sanitizers:
+    runs-on: ubuntu-24.04
+    env:
+      CC: clang
+      CXX: clang++
+    steps:
+      - uses: actions/checkout@v4
+      - uses: seanmiddleditch/gha-setup-ninja@v6
+      - name: Install dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes curl unzip libx11-dev libxext-dev libxrandr-dev \
+            libxcursor-dev libxi-dev libxfixes-dev libwayland-dev libxkbcommon-dev
+          bash scripts/bootstrap.sh
+          echo "$PWD/.cache/tools/slang/bin" >> "$GITHUB_PATH"
+      - run: cmake --preset asan
+      - run: cmake --build --preset asan
+      - run: ctest --preset asan --output-on-failure
+
+  formatting:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check clang-format
+        shell: bash
+        run: |
+          find include src tests -type f \( -name '*.cpp' -o -name '*.hpp' \) -print0 \
+            | xargs -0 clang-format-18 --dry-run --Werror

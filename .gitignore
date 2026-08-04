@@ -1,0 +1,13 @@
+/build/
+/.cache/
+.arsenal-cache/
+/.vs/
+/.vscode/
+/.idea/
+/_deps/
+*.user
+*.suo
+*.pdb
+*.ilk
+*.log
+compile_commands.json
