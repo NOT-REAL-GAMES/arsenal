@@ -23,6 +23,7 @@
 #include <numeric>
 #include <optional>
 #include <set>
+#include <stdfloat>
 #include <sstream>
 #include <string_view>
 #include <type_traits>
@@ -2281,7 +2282,9 @@ void VulkanContext::destroySwapchain() {
 std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene, float orbitRadians,
                                                               const FreeLookCameraInput& cameraInput,
                                                               bool wireframe, bool showEnvironment,
-                                                              bool cameraCut, float deltaSeconds) {
+                                                              bool cameraCut, float deltaSeconds,
+                                                              const std::optional<std::filesystem::path>&
+                                                                  screenshotPath) {
     if (validationErrorCount_.load(std::memory_order_relaxed) != 0) {
         return std::unexpected(RendererError{RendererErrorCode::RuntimeFailure,
                                              "Vulkan validation reported an earlier renderer error"});
@@ -2391,6 +2394,45 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
             RendererError{RendererErrorCode::RuntimeFailure, resultMessage("vkAcquireNextImageKHR", result)});
     }
     swapchainDirty_ = result == VK_SUBOPTIMAL_KHR;
+
+    // Screenshot readback is created before recording so an allocation failure
+    // never leaves a partially recorded frame behind.
+    struct CaptureBuffer {
+        VmaAllocator allocator{VK_NULL_HANDLE};
+        VkBuffer buffer{VK_NULL_HANDLE};
+        VmaAllocation allocation{VK_NULL_HANDLE};
+        void* mapped{};
+        CaptureBuffer() = default;
+        CaptureBuffer(const CaptureBuffer&) = delete;
+        CaptureBuffer& operator=(const CaptureBuffer&) = delete;
+        ~CaptureBuffer() {
+            if (buffer != VK_NULL_HANDLE) {
+                vmaDestroyBuffer(allocator, buffer, allocation);
+            }
+        }
+    } capture;
+    if (screenshotPath) {
+        VkBufferCreateInfo captureInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        captureInfo.size = static_cast<VkDeviceSize>(swapchainExtent_.width) * swapchainExtent_.height *
+                           4U * sizeof(std::uint16_t);
+        captureInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        captureInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VmaAllocationCreateInfo captureAllocationInfo{};
+        captureAllocationInfo.flags =
+            VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        captureAllocationInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+        VmaAllocationInfo mappedInfo{};
+        capture.allocator = allocator_;
+        if (const VkResult captureResult = vmaCreateBuffer(allocator_, &captureInfo, &captureAllocationInfo,
+                                                           &capture.buffer, &capture.allocation, &mappedInfo);
+            captureResult != VK_SUCCESS) {
+            capture.buffer = VK_NULL_HANDLE;
+            return std::unexpected(RendererError{RendererErrorCode::RuntimeFailure,
+                                                 resultMessage("allocating screenshot readback", captureResult)});
+        }
+        capture.mapped = mappedInfo.pMappedData;
+        nameObject(device_, VK_OBJECT_TYPE_BUFFER, capture.buffer, "Screenshot readback");
+    }
 
     const auto submissionStart = std::chrono::steady_clock::now();
     vkResetCommandPool(device_, frame.commandPool, 0);
@@ -3137,6 +3179,49 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
     dependency.imageMemoryBarrierCount = 1;
     dependency.pImageMemoryBarriers = &smaaResolvedToRead;
     vkCmdPipelineBarrier2(frame.commandBuffer, &dependency);
+    if (capture.buffer != VK_NULL_HANDLE) {
+        beginLabel(frame.commandBuffer, "Screenshot readback", {0.90F, 0.90F, 0.30F, 1.0F});
+        VkImageMemoryBarrier2 toCaptureCopy = smaaResolvedToRead;
+        toCaptureCopy.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        toCaptureCopy.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+        toCaptureCopy.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        toCaptureCopy.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        dependency.pImageMemoryBarriers = &toCaptureCopy;
+        vkCmdPipelineBarrier2(frame.commandBuffer, &dependency);
+        VkBufferImageCopy2 captureRegion{VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2};
+        captureRegion.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        captureRegion.imageExtent = {swapchainExtent_.width, swapchainExtent_.height, 1};
+        VkCopyImageToBufferInfo2 captureCopy{VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2};
+        captureCopy.srcImage = targets.hdr.image;
+        captureCopy.srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        captureCopy.dstBuffer = capture.buffer;
+        captureCopy.regionCount = 1;
+        captureCopy.pRegions = &captureRegion;
+        vkCmdCopyImageToBuffer2(frame.commandBuffer, &captureCopy);
+        VkImageMemoryBarrier2 captureToPresent = toCaptureCopy;
+        captureToPresent.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        captureToPresent.srcAccessMask = VK_ACCESS_2_NONE;
+        captureToPresent.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+        captureToPresent.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+        captureToPresent.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        captureToPresent.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        VkBufferMemoryBarrier2 captureToHost{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
+        captureToHost.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        captureToHost.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        captureToHost.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+        captureToHost.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+        captureToHost.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        captureToHost.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        captureToHost.buffer = capture.buffer;
+        captureToHost.size = VK_WHOLE_SIZE;
+        VkDependencyInfo captureDependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        captureDependency.imageMemoryBarrierCount = 1;
+        captureDependency.pImageMemoryBarriers = &captureToPresent;
+        captureDependency.bufferMemoryBarrierCount = 1;
+        captureDependency.pBufferMemoryBarriers = &captureToHost;
+        vkCmdPipelineBarrier2(frame.commandBuffer, &captureDependency);
+        endLabel(frame.commandBuffer);
+    }
     endLabel(frame.commandBuffer);
     vkCmdWriteTimestamp2(frame.commandBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, timestampQueryPool_,
                          firstTimestampQuery + 5);
@@ -3271,10 +3356,67 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
     }
 
     currentFrame_ = (currentFrame_ + 1) % static_cast<std::uint32_t>(frames_.size());
+    if (capture.buffer != VK_NULL_HANDLE) {
+        if (auto written = writeScreenshot(capture.allocation, capture.mapped, timelineValue, outputMode,
+                                           *screenshotPath);
+            !written) {
+            return written;
+        }
+    }
     if (validationErrorCount_.load(std::memory_order_relaxed) != 0) {
         return std::unexpected(RendererError{RendererErrorCode::RuntimeFailure,
                                              "Vulkan validation reported an error while rendering"});
     }
+    return {};
+}
+
+std::expected<void, RendererError> VulkanContext::writeScreenshot(VmaAllocation allocation, const void* mapped,
+                                                                  std::uint64_t timelineValue,
+                                                                  std::uint32_t outputMode,
+                                                                  const std::filesystem::path& path) {
+    VkSemaphoreWaitInfo waitInfo{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+    waitInfo.semaphoreCount = 1;
+    waitInfo.pSemaphores = &graphicsTimeline_;
+    waitInfo.pValues = &timelineValue;
+    if (const VkResult result = vkWaitSemaphores(device_, &waitInfo, UINT64_MAX); result != VK_SUCCESS) {
+        return std::unexpected(RendererError{RendererErrorCode::RuntimeFailure,
+                                             resultMessage("waiting for screenshot readback", result)});
+    }
+    if (const VkResult result = vmaInvalidateAllocation(allocator_, allocation, 0, VK_WHOLE_SIZE);
+        result != VK_SUCCESS) {
+        return std::unexpected(RendererError{RendererErrorCode::RuntimeFailure,
+                                             resultMessage("invalidating screenshot readback", result)});
+    }
+    if (outputMode != 0U) {
+        spdlog::warn("Screenshot taken while presenting HDR; values are sRGB-encoded with clipping");
+    }
+    const std::uint32_t width = swapchainExtent_.width;
+    const std::uint32_t height = swapchainExtent_.height;
+    const auto* source = static_cast<const std::float16_t*>(mapped);
+    std::vector<std::byte> pixels(static_cast<std::size_t>(width) * height * 4U);
+    const auto encode = [](float linear) {
+        const float clamped = std::isfinite(linear) ? std::clamp(linear, 0.0F, 1.0F) : 0.0F;
+        const float encoded = clamped <= 0.0031308F ? clamped * 12.92F
+                                                    : 1.055F * std::pow(clamped, 1.0F / 2.4F) - 0.055F;
+        return static_cast<std::byte>(std::lround(encoded * 255.0F));
+    };
+    for (std::uint32_t row = 0; row < height; ++row) {
+        // The HDR intermediate is stored with Vulkan's positive-height viewport
+        // orientation; the presentation pass flips it, so flip here as well.
+        const std::size_t sourceRow = static_cast<std::size_t>(height - 1U - row) * width * 4U;
+        const std::size_t destinationRow = static_cast<std::size_t>(row) * width * 4U;
+        for (std::size_t texel = 0; texel < static_cast<std::size_t>(width) * 4U; texel += 4U) {
+            for (std::size_t channel = 0; channel < 3U; ++channel) {
+                pixels[destinationRow + texel + channel] =
+                    encode(static_cast<float>(source[sourceRow + texel + channel]));
+            }
+            pixels[destinationRow + texel + 3U] = std::byte{0xff};
+        }
+    }
+    if (auto written = assets::writePngRgba8(path, width, height, pixels); !written) {
+        return std::unexpected(RendererError{RendererErrorCode::RuntimeFailure, written.error()});
+    }
+    spdlog::info("Wrote screenshot {}", path.string());
     return {};
 }
 

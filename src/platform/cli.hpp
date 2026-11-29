@@ -14,6 +14,7 @@ struct CommandLineOptions {
     std::optional<std::filesystem::path> scene;
     std::optional<std::filesystem::path> environment;
     std::optional<std::filesystem::path> benchmarkOutput;
+    std::optional<std::filesystem::path> screenshot;
     HdrMode hdr{HdrMode::Auto};
     float environmentIntensity{1.0F};
     float environmentRotationRadians{};

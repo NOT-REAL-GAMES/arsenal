@@ -82,6 +82,12 @@ std::expected<CommandLineOptions, std::string> parseCommandLine(int argc, char**
                 return std::unexpected(value.error());
             }
             options.benchmarkOutput = std::filesystem::path{*value};
+        } else if (argument == "--screenshot") {
+            const auto value = requireValue(argument);
+            if (!value) {
+                return std::unexpected(value.error());
+            }
+            options.screenshot = std::filesystem::path{*value};
         } else if (argument == "--frames") {
             const auto value = requireValue(argument);
             if (!value) {
@@ -114,6 +120,9 @@ std::expected<CommandLineOptions, std::string> parseCommandLine(int argc, char**
     if (options.headless && options.frames == 0) {
         options.frames = 1;
     }
+    if (options.screenshot && options.frames == 0) {
+        return std::unexpected("--screenshot captures the last frame; pass --frames or --headless");
+    }
     return options;
 }
 
@@ -130,6 +139,7 @@ Usage: arsenal [options]
   --hdr auto|off|on       Select presentation color mode
   --benchmark <json>      Write benchmark/capability output
   --frames <count>        Exit after a fixed frame count
+  --screenshot <png>      Save the last frame as an sRGB PNG (needs --frames)
   --headless              Create a hidden surface (defaults to one frame)
   --help                  Show this message
 )";

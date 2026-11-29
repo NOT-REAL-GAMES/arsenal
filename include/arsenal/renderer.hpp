@@ -188,6 +188,9 @@ struct FrameInput {
     bool cameraCut{};
     bool wireframe{};
     bool showEnvironment{true};
+    // Writes this frame's final display image as an sRGB PNG. The frame waits
+    // for GPU completion, so this is a debugging/regression tool, not a hot path.
+    std::optional<std::filesystem::path> screenshotPath;
 };
 
 struct RendererMetrics {

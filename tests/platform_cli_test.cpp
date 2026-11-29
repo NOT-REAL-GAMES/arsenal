@@ -20,6 +20,21 @@ TEST_CASE("renderer CLI parses environment and exposure controls", "[cli]") {
     CHECK(options->exposureBiasEv == -1.25F);
 }
 
+TEST_CASE("renderer CLI captures a screenshot of the final frame", "[cli]") {
+    const char* arguments[] = {"arsenal", "--frames", "60", "--screenshot", "shot.png"};
+    auto options = arsenal::platform::parseCommandLine(static_cast<int>(std::size(arguments)),
+                                                       const_cast<char**>(arguments));
+    REQUIRE(options.has_value());
+    REQUIRE(options->screenshot.has_value());
+    CHECK(options->screenshot->filename() == "shot.png");
+    CHECK(options->frames == 60U);
+
+    const char* unbounded[] = {"arsenal", "--screenshot", "shot.png"};
+    CHECK_FALSE(arsenal::platform::parseCommandLine(static_cast<int>(std::size(unbounded)),
+                                                    const_cast<char**>(unbounded))
+                    .has_value());
+}
+
 TEST_CASE("renderer CLI rejects invalid environment controls", "[cli]") {
     const char* arguments[] = {"arsenal", "--environment-intensity", "-1"};
     CHECK_FALSE(arsenal::platform::parseCommandLine(static_cast<int>(std::size(arguments)),

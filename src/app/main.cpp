@@ -294,6 +294,11 @@ int main(int argc, char** argv) {
                 freeLookActive = true;
             }
         }
+        // renderedFrames only advances once the scene is ready, so the capture
+        // lands on the same frame the loop is about to exit after.
+        const bool captureThisFrame = options->screenshot && sceneReady &&
+                                      (!options->benchmarkOutput || sceneLoadComplete) &&
+                                      renderedFrames + 1 == options->frames;
         if (auto result = renderer.render({.scene = scene,
                                            .deltaSeconds = deltaSeconds,
                                            .camera = {.enabled = freeLookActive,
@@ -305,7 +310,10 @@ int main(int argc, char** argv) {
                                                       .speedMultiplier = speedMultiplier},
                                            .cameraCut = cameraCut,
                                            .wireframe = wireframe,
-                                           .showEnvironment = showEnvironment});
+                                           .showEnvironment = showEnvironment,
+                                           .screenshotPath = captureThisFrame
+                                                                 ? options->screenshot
+                                                                 : std::nullopt});
             !result) {
             std::cerr << result.error().toJson() << '\n';
             renderFailed = true;

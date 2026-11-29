@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <deque>
 #include <expected>
+#include <filesystem>
 #include <optional>
 #include <mutex>
 #include <span>
@@ -95,7 +96,8 @@ class VulkanContext {
     [[nodiscard]] std::expected<void, RendererError>
     renderFrame(SceneBinding scene = {}, float orbitRadians = 0.0F,
                 const FreeLookCameraInput& cameraInput = {}, bool wireframe = false,
-                bool showEnvironment = true, bool cameraCut = false, float deltaSeconds = 0.0F);
+                bool showEnvironment = true, bool cameraCut = false, float deltaSeconds = 0.0F,
+                const std::optional<std::filesystem::path>& screenshotPath = std::nullopt);
     [[nodiscard]] RendererMetrics metrics() const;
     void requestResize(Extent2D extent);
     void shutdown();
@@ -105,6 +107,9 @@ class VulkanContext {
     }
 
   private:
+    [[nodiscard]] std::expected<void, RendererError>
+    writeScreenshot(VmaAllocation allocation, const void* mapped, std::uint64_t timelineValue,
+                    std::uint32_t outputMode, const std::filesystem::path& path);
     struct GpuHeap {
         VkBuffer buffer{VK_NULL_HANDLE};
         VmaAllocation allocation{VK_NULL_HANDLE};

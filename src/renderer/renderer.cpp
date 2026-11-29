@@ -691,7 +691,7 @@ std::expected<void, RendererError> Renderer::render(const FrameInput& input) {
     }
     auto rendered = impl_->context.renderFrame(binding, impl_->orbitRadians, input.camera, input.wireframe,
                                                input.showEnvironment, input.cameraCut,
-                                               input.deltaSeconds);
+                                               input.deltaSeconds, input.screenshotPath);
     if (rendered) {
         impl_->submittedFrameSerial.fetch_add(1, std::memory_order_release);
     }

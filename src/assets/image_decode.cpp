@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 #include <cmath>
+#include <fstream>
 #include <limits>
 
 #define STBI_NO_STDIO
@@ -11,6 +12,9 @@
 #define STBI_ONLY_HDR
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb_image.h>
+#define STBI_WRITE_NO_STDIO
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include <stb_image_write.h>
 
 namespace arsenal::assets {
 
@@ -72,6 +76,33 @@ std::expected<DecodedHdrImage, std::string> decodeRadianceHdr(std::span<const st
     result.rgba32f.assign(values.begin(), values.end());
     stbi_image_free(pixels);
     return result;
+}
+
+std::expected<void, std::string> writePngRgba8(const std::filesystem::path& path, std::uint32_t width,
+                                               std::uint32_t height, std::span<const std::byte> rgba8) {
+    constexpr std::uint32_t kMaximumDimension = 1U << 15U;
+    if (width == 0 || height == 0 || width > kMaximumDimension || height > kMaximumDimension) {
+        return std::unexpected("PNG dimensions are empty or too large");
+    }
+    if (rgba8.size() != static_cast<std::size_t>(width) * height * 4U) {
+        return std::unexpected("PNG pixel buffer does not match its dimensions");
+    }
+    std::vector<unsigned char> encoded;
+    const auto append = [](void* context, void* data, int size) {
+        auto& output = *static_cast<std::vector<unsigned char>*>(context);
+        const auto* bytes = static_cast<const unsigned char*>(data);
+        output.insert(output.end(), bytes, bytes + size);
+    };
+    if (stbi_write_png_to_func(append, &encoded, static_cast<int>(width), static_cast<int>(height), 4,
+                               rgba8.data(), static_cast<int>(width * 4U)) == 0) {
+        return std::unexpected("PNG encode failed");
+    }
+    std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+    stream.write(reinterpret_cast<const char*>(encoded.data()), static_cast<std::streamsize>(encoded.size()));
+    if (!stream) {
+        return std::unexpected("unable to write PNG " + path.string());
+    }
+    return {};
 }
 
 } // namespace arsenal::assets
