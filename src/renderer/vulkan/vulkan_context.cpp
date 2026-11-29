@@ -2291,6 +2291,9 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
     }
     if (swapchainDirty_) {
         if (graphicsQueue_ != VK_NULL_HANDLE) {
+            // Scene loads submit to this queue from worker threads; Vulkan requires
+            // every queue operation to be externally synchronized.
+            std::lock_guard queueOrderLock(queueOrderMutex_);
             vkQueueWaitIdle(graphicsQueue_);
         }
         destroySwapchain();
@@ -2547,7 +2550,7 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
         std::array<float, 4> sunColorEnvironment;
         std::uint32_t exposureDescriptorIndex;
         std::uint32_t environmentDescriptorIndex;
-        std::uint32_t tlasDescriptorIndex;
+        std::uint32_t rayTracingDescriptorIndex;
         std::uint32_t cameraCut;
         std::array<float, 4> exposureParameters;
         std::array<float, 4> exposureAdaptation;
@@ -2573,7 +2576,7 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
         {config_.sun.color[0], config_.sun.color[1], config_.sun.color[2], config_.environment.intensity},
         exposure_.descriptorIndex,
         environment_.descriptorBaseIndex,
-        scene.tlasDescriptorIndex,
+        scene.rayTracingDescriptorIndex,
         (effectiveCameraCut || !exposureStateInitialized_) ? 1U : 0U,
         {config_.exposure.compensationEv, config_.exposure.minimumEv, config_.exposure.maximumEv,
          std::max(deltaSeconds, 0.0F)},
@@ -4960,7 +4963,7 @@ std::expected<SceneBinding, RendererError> VulkanContext::uploadSceneCache(Prepa
     }
 
     const SceneBinding binding{
-        scene.descriptorIndex, scene.tlasDescriptorIndex,   scene.transparentSortDescriptorIndex,
+        scene.descriptorIndex, scene.rayTracingDescriptorIndex,   scene.transparentSortDescriptorIndex,
         scene.meshletCount,    scene.transparentSortBuffer, scene.center,
         scene.halfExtent};
     {
@@ -5819,16 +5822,27 @@ std::expected<void, RendererError> VulkanContext::buildSceneAccelerationStructur
             createInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
             operation = vkCreateAccelerationStructureKHR(device_, &createInfo, nullptr, &scene.tlas.handle);
         }
-        auto tlasDescriptor =
-            resourceArena_->allocatePersistent(resourceDescriptorStride_, bufferDescriptorAlignment_);
-        if (operation == VK_SUCCESS && !tlasDescriptor) {
-            operation = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        // Shaders reach the TLAS through a small storage buffer holding its device address
+        // instead of an acceleration-structure heap descriptor. Slang lowers heap-indexed
+        // RaytracingAccelerationStructure loads to an 8-byte-strided view of the heap that does
+        // not follow the unified descriptor stride, so traversal would read unrelated bytes.
+        if (operation == VK_SUCCESS) {
+            VkBufferCreateInfo constantsInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+            constantsInfo.size = sizeof(RayTracingConstants);
+            constantsInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                                  VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+            constantsInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            operation = vmaCreateBuffer(allocator_, &constantsInfo, &deviceAllocationInfo,
+                                        &scene.rayTracingBuffer, &scene.rayTracingAllocation, nullptr);
+            if (operation == VK_SUCCESS) {
+                nameObject(device_, VK_OBJECT_TYPE_BUFFER, scene.rayTracingBuffer, "Ray-tracing constants");
+            }
         }
         VkBuffer instanceStaging{VK_NULL_HANDLE};
         VmaAllocation instanceStagingAllocation{VK_NULL_HANDLE};
         VmaAllocationInfo instanceMapped{};
-        const VkDeviceSize descriptorOffset = alignUp(instanceBytes, bufferDescriptorAlignment_);
-        stagingInfo.size = descriptorOffset + accelerationStructureDescriptorSize_;
+        const VkDeviceSize constantsOffset = alignUp(instanceBytes, alignof(RayTracingConstants));
+        stagingInfo.size = constantsOffset + sizeof(RayTracingConstants);
         if (operation == VK_SUCCESS) {
             operation = vmaCreateBuffer(allocator_, &stagingInfo, &hostAllocationInfo, &instanceStaging,
                                         &instanceStagingAllocation, &instanceMapped);
@@ -5841,15 +5855,14 @@ std::expected<void, RendererError> VulkanContext::buildSceneAccelerationStructur
             VkAccelerationStructureDeviceAddressInfoKHR asAddressInfo{
                 VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};
             asAddressInfo.accelerationStructure = scene.tlas.handle;
-            VkDeviceAddressRangeEXT addressRange{
-                vkGetAccelerationStructureDeviceAddressKHR(device_, &asAddressInfo), scene.tlas.bytes};
-            VkResourceDescriptorInfoEXT descriptorInfo{VK_STRUCTURE_TYPE_RESOURCE_DESCRIPTOR_INFO_EXT};
-            descriptorInfo.type = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
-            descriptorInfo.data.pAddressRange = &addressRange;
-            VkHostAddressRangeEXT output{static_cast<std::byte*>(instanceMapped.pMappedData) +
-                                             descriptorOffset,
-                                         static_cast<std::size_t>(accelerationStructureDescriptorSize_)};
-            operation = vkWriteResourceDescriptorsEXT(device_, 1, &descriptorInfo, &output);
+            RayTracingConstants constants{};
+            constants.tlasAddress = vkGetAccelerationStructureDeviceAddressKHR(device_, &asAddressInfo);
+            constants.instanceCount = instanceCount;
+            std::memcpy(static_cast<std::byte*>(instanceMapped.pMappedData) + constantsOffset, &constants,
+                        sizeof(constants));
+            if (constants.tlasAddress == 0) {
+                operation = VK_ERROR_VALIDATION_FAILED_EXT;
+            }
             if (operation == VK_SUCCESS) {
                 operation = vmaFlushAllocation(allocator_, instanceStagingAllocation, 0, VK_WHOLE_SIZE);
             }
@@ -5890,15 +5903,14 @@ std::expected<void, RendererError> VulkanContext::buildSceneAccelerationStructur
             instanceCopy.pRegions = &copyRegions[0];
             vkCmdCopyBuffer2(commandBuffer, &instanceCopy);
             copyRegions[1].sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2;
-            copyRegions[1].srcOffset = descriptorOffset;
-            copyRegions[1].dstOffset = tlasDescriptor->offset;
-            copyRegions[1].size = accelerationStructureDescriptorSize_;
-            VkCopyBufferInfo2 descriptorCopy{VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2};
-            descriptorCopy.srcBuffer = instanceStaging;
-            descriptorCopy.dstBuffer = resourceHeap_.buffer;
-            descriptorCopy.regionCount = 1;
-            descriptorCopy.pRegions = &copyRegions[1];
-            vkCmdCopyBuffer2(commandBuffer, &descriptorCopy);
+            copyRegions[1].srcOffset = constantsOffset;
+            copyRegions[1].size = sizeof(RayTracingConstants);
+            VkCopyBufferInfo2 constantsCopy{VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2};
+            constantsCopy.srcBuffer = instanceStaging;
+            constantsCopy.dstBuffer = scene.rayTracingBuffer;
+            constantsCopy.regionCount = 1;
+            constantsCopy.pRegions = &copyRegions[1];
+            vkCmdCopyBuffer2(commandBuffer, &constantsCopy);
             std::array<VkBufferMemoryBarrier2, 2> barriers{};
             barriers[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
             barriers[0].srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
@@ -5910,11 +5922,10 @@ std::expected<void, RendererError> VulkanContext::buildSceneAccelerationStructur
             barriers[0].buffer = scene.rtInstanceBuffer;
             barriers[0].size = VK_WHOLE_SIZE;
             barriers[1] = barriers[0];
-            barriers[1].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-            barriers[1].dstAccessMask = VK_ACCESS_2_RESOURCE_HEAP_READ_BIT_EXT;
-            barriers[1].buffer = resourceHeap_.buffer;
-            barriers[1].offset = tlasDescriptor->offset;
-            barriers[1].size = accelerationStructureDescriptorSize_;
+            barriers[1].dstStageMask =
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+            barriers[1].dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+            barriers[1].buffer = scene.rayTracingBuffer;
             // Compacted BLAS copies completed in an earlier graphics submission.
             // Make those writes available before the TLAS build dereferences the
             // instance addresses. Queue submission order alone is not a memory
@@ -5937,7 +5948,8 @@ std::expected<void, RendererError> VulkanContext::buildSceneAccelerationStructur
             VkMemoryBarrier2 traversalReady{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
             traversalReady.srcStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
             traversalReady.srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
-            traversalReady.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            traversalReady.dstStageMask =
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
             traversalReady.dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
             VkDependencyInfo traversalDependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
             traversalDependency.memoryBarrierCount = 1;
@@ -5955,11 +5967,14 @@ std::expected<void, RendererError> VulkanContext::buildSceneAccelerationStructur
             vmaDestroyBuffer(allocator_, instanceStaging, instanceStagingAllocation);
         }
         if (operation == VK_SUCCESS) {
-            scene.tlasDescriptor = *tlasDescriptor;
-            scene.tlasDescriptorIndex =
-                static_cast<std::uint32_t>(tlasDescriptor->offset / resourceDescriptorStride_);
-        } else if (tlasDescriptor) {
-            [[maybe_unused]] const bool retired = resourceArena_->retire(*tlasDescriptor, 0);
+            auto descriptor = uploadBufferDescriptor(scene.rayTracingBuffer, sizeof(RayTracingConstants),
+                                                     "Upload ray-tracing constants descriptor");
+            if (descriptor) {
+                scene.rayTracingDescriptor = descriptor->first;
+                scene.rayTracingDescriptorIndex = descriptor->second;
+            } else {
+                operation = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            }
         }
     }
 
@@ -5999,6 +6014,10 @@ std::expected<void, RendererError> VulkanContext::buildSceneAccelerationStructur
         if (scene.rtInstanceBuffer != VK_NULL_HANDLE) {
             vmaDestroyBuffer(allocator_, scene.rtInstanceBuffer, scene.rtInstanceAllocation);
             scene.rtInstanceBuffer = VK_NULL_HANDLE;
+        }
+        if (scene.rayTracingBuffer != VK_NULL_HANDLE) {
+            vmaDestroyBuffer(allocator_, scene.rayTracingBuffer, scene.rayTracingAllocation);
+            scene.rayTracingBuffer = VK_NULL_HANDLE;
         }
         if (scene.rtGeometryBuffer != VK_NULL_HANDLE) {
             vmaDestroyBuffer(allocator_, scene.rtGeometryBuffer, scene.rtGeometryAllocation);
@@ -6382,6 +6401,9 @@ VulkanContext::createInfrastructure(const VkPhysicalDeviceDescriptorHeapProperti
 void VulkanContext::shutdown() {
     if (device_ != VK_NULL_HANDLE) {
         if (graphicsQueue_ != VK_NULL_HANDLE) {
+            // Scene loads submit to this queue from worker threads; Vulkan requires
+            // every queue operation to be externally synchronized.
+            std::lock_guard queueOrderLock(queueOrderMutex_);
             vkQueueWaitIdle(graphicsQueue_);
         }
         destroySwapchain();
@@ -6518,8 +6540,8 @@ void VulkanContext::shutdown() {
                     vmaDestroyBuffer(allocator_, scene.transparentSortBuffer,
                                      scene.transparentSortAllocation);
                 }
-                if (scene.tlasDescriptor.size != 0 && resourceArena_) {
-                    [[maybe_unused]] const bool retired = resourceArena_->retire(scene.tlasDescriptor, 0);
+                if (scene.rayTracingDescriptor.size != 0 && resourceArena_) {
+                    [[maybe_unused]] const bool retired = resourceArena_->retire(scene.rayTracingDescriptor, 0);
                 }
                 if (scene.tlas.handle != VK_NULL_HANDLE) {
                     vkDestroyAccelerationStructureKHR(device_, scene.tlas.handle, nullptr);
@@ -6540,6 +6562,9 @@ void VulkanContext::shutdown() {
                 }
                 if (scene.rtInstanceBuffer != VK_NULL_HANDLE) {
                     vmaDestroyBuffer(allocator_, scene.rtInstanceBuffer, scene.rtInstanceAllocation);
+                }
+                if (scene.rayTracingBuffer != VK_NULL_HANDLE) {
+                    vmaDestroyBuffer(allocator_, scene.rayTracingBuffer, scene.rayTracingAllocation);
                 }
                 for (GpuTexture& texture : scene.textures) {
                     if (texture.view != VK_NULL_HANDLE) {

@@ -94,7 +94,8 @@ arsenal_add_slang_shader(arsenal_shader_visibility_fragment
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/visibility.slang" fragment fragmentMain)
 arsenal_add_slang_shader(arsenal_shader_pbr_compute
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/pbr.slang" compute main
-    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/proxima_ggx.slang")
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/proxima_ggx.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/ray_tracing.slang")
 arsenal_add_slang_shader(arsenal_shader_transparent_sort
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/transparent_sort.slang" compute main)
 arsenal_add_slang_shader(arsenal_shader_forward_task

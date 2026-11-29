@@ -33,9 +33,19 @@ namespace arsenal::vulkan {
 
 enum class TextureSemantic : std::uint8_t { Linear, Srgb, Normal };
 
+// Mirrors RayTracingConstants in assets/shaders/ray_tracing.slang. Shaders reach the
+// TLAS through this buffer rather than an acceleration-structure heap descriptor.
+struct RayTracingConstants {
+    std::uint64_t tlasAddress{};
+    std::uint32_t instanceCount{};
+    std::uint32_t reserved{};
+};
+static_assert(sizeof(RayTracingConstants) == 16);
+
 struct SceneBinding {
     std::uint32_t descriptorIndex{};
-    std::uint32_t tlasDescriptorIndex{};
+    // Storage-buffer descriptor for the scene's RayTracingConstants; 0 when the scene has no TLAS.
+    std::uint32_t rayTracingDescriptorIndex{};
     std::uint32_t transparentSortDescriptorIndex{};
     std::uint32_t meshletCount{};
     VkBuffer transparentSortBuffer{VK_NULL_HANDLE};
@@ -215,8 +225,10 @@ class VulkanContext {
         std::uint32_t transparentSortDescriptorIndex{};
         std::vector<AccelerationStructure> blas;
         AccelerationStructure tlas;
-        HeapAllocation tlasDescriptor;
-        std::uint32_t tlasDescriptorIndex{};
+        VkBuffer rayTracingBuffer{VK_NULL_HANDLE};
+        VmaAllocation rayTracingAllocation{VK_NULL_HANDLE};
+        HeapAllocation rayTracingDescriptor;
+        std::uint32_t rayTracingDescriptorIndex{};
     };
     struct FreeLookCameraState {
         std::array<float, 3> position{};

@@ -1,4 +1,5 @@
 #include "proxima_ggx.slang"
+#include "ray_tracing.slang"
 
 static const uint kInvalidIndex = 0xffffffffu;
 static const float kPi = 3.14159265358979323846;
@@ -29,7 +30,7 @@ struct FramePushData
     float4 sunColorEnvironment;
     uint exposureDescriptorIndex;
     uint environmentDescriptorIndex;
-    uint tlasDescriptorIndex;
+    uint rayTracingDescriptorIndex;
     uint cameraCut;
     float4 exposureParameters;
     float4 exposureAdaptation;
@@ -252,10 +253,9 @@ float sampleShadowAlpha(ByteAddressBuffer scene, uint instanceIndex, uint triang
 float traceSunVisibility(ByteAddressBuffer scene, float3 worldPosition, float3 geometricNormal,
                          float3 light)
 {
-    if (pushData.tlasDescriptorIndex == 0u || pushData.cameraPosition.w < 0.5)
+    if (!sceneHasTlas(pushData.rayTracingDescriptorIndex) || pushData.cameraPosition.w < 0.5)
         return 1.0;
-    RaytracingAccelerationStructure tlas =
-        ResourceDescriptorHeap[pushData.tlasDescriptorIndex];
+    RaytracingAccelerationStructure tlas = loadSceneTlas(pushData.rayTracingDescriptorIndex);
     const uint rayFlags = RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH |
                           RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES;
     RayDesc ray;

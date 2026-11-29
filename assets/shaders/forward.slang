@@ -29,7 +29,7 @@ struct FramePushData
     float4 sunColorEnvironment;
     uint exposureDescriptorIndex;
     uint environmentDescriptorIndex;
-    uint tlasDescriptorIndex;
+    uint rayTracingDescriptorIndex;
     uint cameraCut;
     float4 exposureParameters;
     float4 exposureAdaptation;
