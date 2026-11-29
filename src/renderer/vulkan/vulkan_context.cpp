@@ -52,7 +52,7 @@ constexpr std::array<const char*, 14> kRequiredDeviceExtensions{
     VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME};
 
 constexpr std::size_t kMaximumMetricSamples = 16'384;
-constexpr std::uint32_t kFrameTimestampCount = 7;
+constexpr std::uint32_t kFrameTimestampCount = 8;
 
 void recordMetricSample(std::vector<double>& samples, double value) {
     if (samples.size() == kMaximumMetricSamples) {
@@ -855,6 +855,15 @@ void requireBufferFormat(std::vector<RequirementIssue>& issues, VkPhysicalDevice
                       VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT,
                   "VK_FORMAT_R16G16B16A16_SFLOAT",
                   "HDR lighting requires color-attachment, storage-image, and sampled-image support");
+    constexpr VkFormatFeatureFlags2 kUntypedStorageFeatures = VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT |
+                                                              VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |
+                                                              VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
+    requireFormat(candidate.issues, device, VK_FORMAT_R16G16B16A16_SFLOAT, kUntypedStorageFeatures,
+                  "VK_FORMAT_R16G16B16A16_SFLOAT",
+                  "ray-traced reflection denoising reads and writes storage images without a declared format");
+    requireFormat(candidate.issues, device, VK_FORMAT_R32G32B32A32_UINT, kUntypedStorageFeatures,
+                  "VK_FORMAT_R32G32B32A32_UINT",
+                  "the ray-traced reflection guide requires format-less storage-image reads and writes");
     requireFormat(candidate.issues, device, VK_FORMAT_R16G16_SFLOAT,
                   VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT,
                   "VK_FORMAT_R16G16_SFLOAT",
@@ -1527,8 +1536,28 @@ VulkanContext::createSmokeShader(const RendererCapabilities& capabilities) {
         !result) {
         return result;
     }
-    return createShader("present.fragment.spv", "main", VK_SHADER_STAGE_FRAGMENT_BIT, 0, kHeapShader,
-                        presentFragmentShader_);
+    if (auto result = createShader("present.fragment.spv", "main", VK_SHADER_STAGE_FRAGMENT_BIT, 0, kHeapShader,
+                                   presentFragmentShader_);
+        !result) {
+        return result;
+    }
+    if (auto result = createShader("reflection_trace.compute.spv", "main", VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                   kHeapShader, reflectionTraceShader_);
+        !result) {
+        return result;
+    }
+    if (auto result = createShader("reflection_temporal.compute.spv", "main", VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                   kHeapShader, reflectionTemporalShader_);
+        !result) {
+        return result;
+    }
+    if (auto result = createShader("reflection_filter.compute.spv", "main", VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                   kHeapShader, reflectionFilterShader_);
+        !result) {
+        return result;
+    }
+    return createShader("reflection_composite.compute.spv", "main", VK_SHADER_STAGE_COMPUTE_BIT, 0, kHeapShader,
+                        reflectionCompositeShader_);
 }
 
 std::expected<void, RendererError> VulkanContext::createExposureResources() {
@@ -2069,9 +2098,30 @@ std::expected<void, RendererError> VulkanContext::createSwapchain() {
                          VK_IMAGE_ASPECT_COLOR_BIT) != VK_SUCCESS ||
             createTarget(targets.smaaWeights, VK_FORMAT_R16G16B16A16_SFLOAT,
                          VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                         VK_IMAGE_ASPECT_COLOR_BIT) != VK_SUCCESS ||
+            createTarget(targets.reflectionGuide, VK_FORMAT_R32G32B32A32_UINT, VK_IMAGE_USAGE_STORAGE_BIT,
+                         VK_IMAGE_ASPECT_COLOR_BIT) != VK_SUCCESS ||
+            createTarget(targets.specularAlbedo, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT,
+                         VK_IMAGE_ASPECT_COLOR_BIT) != VK_SUCCESS ||
+            createTarget(targets.reflectionRadiance, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT,
+                         VK_IMAGE_ASPECT_COLOR_BIT) != VK_SUCCESS ||
+            createTarget(targets.reflectionHistory, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT,
+                         VK_IMAGE_ASPECT_COLOR_BIT) != VK_SUCCESS ||
+            createTarget(targets.reflectionFiltered, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT,
                          VK_IMAGE_ASPECT_COLOR_BIT) != VK_SUCCESS) {
             return std::unexpected(RendererError{RendererErrorCode::RuntimeFailure,
-                                                 "failed to create visibility, HDR, or SMAA targets"});
+                                                 "failed to create visibility, HDR, SMAA, or reflection targets"});
+        }
+        for (const auto& [target, name] :
+             {std::pair{&targets.reflectionGuide, "Reflection guide"},
+              std::pair{&targets.specularAlbedo, "Specular albedo"},
+              std::pair{&targets.reflectionRadiance, "Reflection radiance"},
+              std::pair{&targets.reflectionHistory, "Reflection history"},
+              std::pair{&targets.reflectionFiltered, "Reflection filtered"}}) {
+            nameObject(device_, VK_OBJECT_TYPE_IMAGE, target->image,
+                       std::string{name} + " frame " + std::to_string(frameIndex));
+            nameObject(device_, VK_OBJECT_TYPE_IMAGE_VIEW, target->view,
+                       std::string{name} + " view frame " + std::to_string(frameIndex));
         }
         nameObject(device_, VK_OBJECT_TYPE_IMAGE, targets.visibility.image,
                    "Visibility IDs frame " + std::to_string(frameIndex));
@@ -2160,6 +2210,15 @@ std::expected<void, RendererError> VulkanContext::createSwapchain() {
             !result) {
             return result;
         }
+        for (TargetImage* target : {&targets.reflectionGuide, &targets.specularAlbedo, &targets.reflectionRadiance,
+                                    &targets.reflectionHistory, &targets.reflectionFiltered}) {
+            if (auto result =
+                    createDescriptor(*target, VK_IMAGE_ASPECT_COLOR_BIT, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                                     VK_IMAGE_LAYOUT_GENERAL, true);
+                !result) {
+                return result;
+            }
+        }
         for (TargetImage* target : {&targets.smaaEdgesResolved, &targets.smaaWeights}) {
             if (auto result =
                     createDescriptor(*target, VK_IMAGE_ASPECT_COLOR_BIT, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
@@ -2213,6 +2272,30 @@ std::expected<void, RendererError> VulkanContext::createSwapchain() {
                                                      "failed to create exposure readback buffer"});
             }
             frame.exposureReadbackMapped = readbackAllocation.pMappedData;
+            VkBufferCreateInfo constantsInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+            constantsInfo.size = sizeof(FrameConstants);
+            constantsInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+            constantsInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            VmaAllocationCreateInfo constantsAllocationInfo{};
+            constantsAllocationInfo.flags =
+                VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+            constantsAllocationInfo.usage = VMA_MEMORY_USAGE_AUTO;
+            VmaAllocationInfo constantsAllocation{};
+            if (vmaCreateBuffer(allocator_, &constantsInfo, &constantsAllocationInfo, &frame.frameConstants,
+                                &frame.frameConstantsAllocation, &constantsAllocation) != VK_SUCCESS) {
+                return std::unexpected(
+                    RendererError{RendererErrorCode::RuntimeFailure, "failed to create frame constants buffer"});
+            }
+            frame.frameConstantsMapped = constantsAllocation.pMappedData;
+            nameObject(device_, VK_OBJECT_TYPE_BUFFER, frame.frameConstants,
+                       "Frame constants " + std::to_string(frameIndex));
+            auto constantsDescriptor = uploadBufferDescriptor(frame.frameConstants, sizeof(FrameConstants),
+                                                              "Upload frame constants descriptor");
+            if (!constantsDescriptor) {
+                return std::unexpected(std::move(constantsDescriptor.error()));
+            }
+            frame.frameConstantsDescriptor = constantsDescriptor->first;
+            frame.frameConstantsDescriptorIndex = constantsDescriptor->second;
             nameObject(device_, VK_OBJECT_TYPE_COMMAND_POOL, frame.commandPool,
                        "Frame command pool " + std::to_string(frameIndex));
             nameObject(device_, VK_OBJECT_TYPE_COMMAND_BUFFER, frame.commandBuffer,
@@ -2254,8 +2337,14 @@ void VulkanContext::destroySwapchain() {
         destroyTarget(targets.opaqueHdr);
         destroyTarget(targets.smaaEdgesResolved);
         destroyTarget(targets.smaaWeights);
+        destroyTarget(targets.reflectionGuide);
+        destroyTarget(targets.specularAlbedo);
+        destroyTarget(targets.reflectionRadiance);
+        destroyTarget(targets.reflectionHistory);
+        destroyTarget(targets.reflectionFiltered);
         targets.initialized = false;
     }
+    reflectionHistoryValid_ = false;
     for (VkSemaphore semaphore : presentReady_) {
         if (semaphore != VK_NULL_HANDLE) {
             vkDestroySemaphore(device_, semaphore, nullptr);
@@ -2361,10 +2450,11 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
         };
         recordInterval(visibilitySamples_, 0, 1);
         recordInterval(pbrShadowSamples_, 1, 2);
-        recordInterval(transparentSamples_, 2, 3);
-        recordInterval(exposureSamples_, 3, 4);
-        recordInterval(smaaSamples_, 4, 5);
-        recordInterval(presentationSamples_, 5, 6);
+        recordInterval(reflectionSamples_, 2, 3);
+        recordInterval(transparentSamples_, 3, 4);
+        recordInterval(exposureSamples_, 4, 5);
+        recordInterval(smaaSamples_, 5, 6);
+        recordInterval(presentationSamples_, 6, 7);
         frame.timestampsPending = false;
     }
     if (frame.exposurePending && frame.exposureReadbackMapped != nullptr) {
@@ -2550,7 +2640,7 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
         std::array<float, 4> sunColorEnvironment;
         std::uint32_t exposureDescriptorIndex;
         std::uint32_t environmentDescriptorIndex;
-        std::uint32_t rayTracingDescriptorIndex;
+        std::uint32_t frameConstantsDescriptorIndex;
         std::uint32_t cameraCut;
         std::array<float, 4> exposureParameters;
         std::array<float, 4> exposureAdaptation;
@@ -2576,13 +2666,55 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
         {config_.sun.color[0], config_.sun.color[1], config_.sun.color[2], config_.environment.intensity},
         exposure_.descriptorIndex,
         environment_.descriptorBaseIndex,
-        scene.rayTracingDescriptorIndex,
+        frame.frameConstantsDescriptorIndex,
         (effectiveCameraCut || !exposureStateInitialized_) ? 1U : 0U,
         {config_.exposure.compensationEv, config_.exposure.minimumEv, config_.exposure.maximumEv,
          std::max(deltaSeconds, 0.0F)},
         {config_.exposure.brightenSpeed, config_.exposure.darkenSpeed,
          config_.exposure.automatic ? 1.0F : 0.0F, config_.environment.rotationRadians}};
     static_assert(sizeof(FramePushData) == 256);
+
+    // Reflection history is only meaningful when the previous frame rendered the same scene
+    // into the other frame slot's targets with reflections enabled and no camera cut.
+    const bool tracedReflections =
+        config_.reflections.rayTraced && scene.descriptorIndex != 0 && scene.tlasAddress != 0;
+    const std::uint32_t previousFrame =
+        (currentFrame_ + static_cast<std::uint32_t>(frames_.size()) - 1U) % static_cast<std::uint32_t>(frames_.size());
+    const FrameTargets& previousTargets = frameTargets_[previousFrame];
+    const bool reflectionHistoryValid = tracedReflections && reflectionHistoryValid_ && !effectiveCameraCut &&
+                                        previousTargets.initialized &&
+                                        reflectionHistorySceneIndex_ == scene.descriptorIndex;
+    {
+        FrameConstants constants{};
+        constants.tlasAddress = scene.tlasAddress;
+        constants.instanceCount = scene.tlasInstanceCount;
+        constants.flags = (tracedReflections ? kFrameFlagRayTracedReflections : 0U) |
+                          (reflectionHistoryValid ? kFrameFlagReflectionHistoryValid : 0U);
+        constants.previousViewProjection = reflectionHistoryValid ? previousViewProjection_ : camera.mvp;
+        const std::array<float, 3> previousEye = reflectionHistoryValid ? previousCameraPosition_ : camera.eye;
+        constants.previousCameraPositionPixelSpread = {
+            previousEye[0], previousEye[1], previousEye[2],
+            2.0F * camera.tanHalfFov / static_cast<float>(swapchainExtent_.height)};
+        constants.frameIndex = reflectionFrameIndex_;
+        constants.reflectionGuide = targets.reflectionGuide.storageDescriptorIndex;
+        constants.previousReflectionGuide = previousTargets.reflectionGuide.storageDescriptorIndex;
+        constants.specularAlbedo = targets.specularAlbedo.storageDescriptorIndex;
+        constants.reflectionRadiance = targets.reflectionRadiance.storageDescriptorIndex;
+        constants.reflectionHistory = targets.reflectionHistory.storageDescriptorIndex;
+        constants.previousReflectionHistory = previousTargets.reflectionHistory.storageDescriptorIndex;
+        constants.reflectionFiltered = targets.reflectionFiltered.storageDescriptorIndex;
+        constants.reflectionParameters = {static_cast<float>(config_.reflections.maximumHistoryFrames),
+                                          config_.reflections.fireflyLuminance,
+                                          config_.reflections.historyClampSigma, 0.0F};
+        std::memcpy(frame.frameConstantsMapped, &constants, sizeof(constants));
+        if (const VkResult flushed =
+                vmaFlushAllocation(allocator_, frame.frameConstantsAllocation, 0, VK_WHOLE_SIZE);
+            flushed != VK_SUCCESS) {
+            vkEndCommandBuffer(frame.commandBuffer);
+            return std::unexpected(RendererError{RendererErrorCode::RuntimeFailure,
+                                                 resultMessage("flushing frame constants", flushed)});
+        }
+    }
     VkPushDataInfoEXT pushInfo{VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT};
     pushInfo.offset = 0;
     pushInfo.data = {&pushData, sizeof(pushData)};
@@ -2789,6 +2921,40 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
     dependency.imageMemoryBarrierCount = static_cast<std::uint32_t>(toCompute.size());
     dependency.pImageMemoryBarriers = toCompute.data();
     vkCmdPipelineBarrier2(frame.commandBuffer, &dependency);
+    // Reflection targets live in GENERAL. They are first written by this frame's PBR pass; the
+    // barrier also orders those writes after the frame two submissions ago read this slot's
+    // history, and after the previous frame's reflection passes wrote the other slot.
+    std::array<VkImageMemoryBarrier2, 5> reflectionTargets{};
+    for (VkImageMemoryBarrier2& barrier : reflectionTargets) {
+        barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        barrier.srcStageMask = targets.initialized ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_2_NONE;
+        barrier.srcAccessMask = targets.initialized
+                                    ? VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+                                    : VK_ACCESS_2_NONE;
+        barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        barrier.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        barrier.oldLayout = targets.initialized ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED;
+        barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    }
+    reflectionTargets[0].image = targets.reflectionGuide.image;
+    reflectionTargets[1].image = targets.specularAlbedo.image;
+    reflectionTargets[2].image = targets.reflectionRadiance.image;
+    reflectionTargets[3].image = targets.reflectionHistory.image;
+    reflectionTargets[4].image = targets.reflectionFiltered.image;
+    VkMemoryBarrier2 previousReflections{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    previousReflections.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    previousReflections.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    previousReflections.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    previousReflections.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+    VkDependencyInfo reflectionDependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    reflectionDependency.memoryBarrierCount = 1;
+    reflectionDependency.pMemoryBarriers = &previousReflections;
+    reflectionDependency.imageMemoryBarrierCount = static_cast<std::uint32_t>(reflectionTargets.size());
+    reflectionDependency.pImageMemoryBarriers = reflectionTargets.data();
+    vkCmdPipelineBarrier2(frame.commandBuffer, &reflectionDependency);
     constexpr VkShaderStageFlagBits kComputeStage = VK_SHADER_STAGE_COMPUTE_BIT;
     vkCmdBindShadersEXT(frame.commandBuffer, 1, &kComputeStage, &pbrComputeShader_);
     vkCmdDispatch(frame.commandBuffer, (swapchainExtent_.width + 7U) / 8U,
@@ -2796,6 +2962,36 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
     endLabel(frame.commandBuffer);
     vkCmdWriteTimestamp2(frame.commandBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, timestampQueryPool_,
                          firstTimestampQuery + 2);
+
+    if (tracedReflections) {
+        beginLabel(frame.commandBuffer, "Ray-traced glossy reflections", {0.55F, 0.80F, 0.95F, 1.0F});
+        // Every reflection pass reads the previous pass's storage-image output in GENERAL; the
+        // composite also read-modify-writes the HDR target the PBR pass produced.
+        VkMemoryBarrier2 reflectionStep{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        reflectionStep.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        reflectionStep.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        reflectionStep.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        reflectionStep.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        VkDependencyInfo stepDependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        stepDependency.memoryBarrierCount = 1;
+        stepDependency.pMemoryBarriers = &reflectionStep;
+        const std::array<std::pair<VkShaderEXT, const char*>, 4> reflectionPasses{
+            std::pair{reflectionTraceShader_, "Trace GGX reflection rays"},
+            std::pair{reflectionTemporalShader_, "Reflection temporal accumulation"},
+            std::pair{reflectionFilterShader_, "Reflection spatial filter"},
+            std::pair{reflectionCompositeShader_, "Reflection filter and composite"}};
+        for (const auto& [shader, name] : reflectionPasses) {
+            vkCmdPipelineBarrier2(frame.commandBuffer, &stepDependency);
+            beginLabel(frame.commandBuffer, name, {0.55F, 0.80F, 0.95F, 1.0F});
+            vkCmdBindShadersEXT(frame.commandBuffer, 1, &kComputeStage, &shader);
+            vkCmdDispatch(frame.commandBuffer, (swapchainExtent_.width + 7U) / 8U,
+                          (swapchainExtent_.height + 7U) / 8U, 1);
+            endLabel(frame.commandBuffer);
+        }
+        endLabel(frame.commandBuffer);
+    }
+    vkCmdWriteTimestamp2(frame.commandBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, timestampQueryPool_,
+                         firstTimestampQuery + 3);
 
     beginLabel(frame.commandBuffer, "Forward transparency and transmission", {0.25F, 0.70F, 0.90F, 1.0F});
     FramePushData forwardPushData = pushData;
@@ -2948,7 +3144,7 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
     vkCmdPipelineBarrier2(frame.commandBuffer, &dependency);
     endLabel(frame.commandBuffer);
     vkCmdWriteTimestamp2(frame.commandBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, timestampQueryPool_,
-                         firstTimestampQuery + 3);
+                         firstTimestampQuery + 4);
 
     beginLabel(frame.commandBuffer, "Histogram exposure", {0.70F, 0.35F, 0.85F, 1.0F});
     VkBufferMemoryBarrier2 exposureToClear{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
@@ -3051,7 +3247,7 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
     vkCmdPipelineBarrier2(frame.commandBuffer, &exposureDependency);
     endLabel(frame.commandBuffer);
     vkCmdWriteTimestamp2(frame.commandBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, timestampQueryPool_,
-                         firstTimestampQuery + 4);
+                         firstTimestampQuery + 5);
 
     beginLabel(frame.commandBuffer, "Display transform and SMAA resolve", {0.20F, 0.65F, 0.95F, 1.0F});
     VkImageMemoryBarrier2 toneMappedToWrite{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
@@ -3227,7 +3423,7 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
     }
     endLabel(frame.commandBuffer);
     vkCmdWriteTimestamp2(frame.commandBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, timestampQueryPool_,
-                         firstTimestampQuery + 5);
+                         firstTimestampQuery + 6);
 
     beginLabel(frame.commandBuffer, "Present display-linear image", {0.25F, 0.75F, 0.45F, 1.0F});
     VkImageMemoryBarrier2 toPresentPass{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
@@ -3288,7 +3484,7 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
     dependency.pImageMemoryBarriers = &toPresent;
     vkCmdPipelineBarrier2(frame.commandBuffer, &dependency);
     vkCmdWriteTimestamp2(frame.commandBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, timestampQueryPool_,
-                         firstTimestampQuery + 6);
+                         firstTimestampQuery + 7);
     endLabel(frame.commandBuffer);
     vkEndCommandBuffer(frame.commandBuffer);
 
@@ -3343,6 +3539,11 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
     frame.completionValue = timelineValue;
     swapchainImageInitialized_[imageIndex] = true;
     targets.initialized = true;
+    previousViewProjection_ = camera.mvp;
+    previousCameraPosition_ = camera.eye;
+    reflectionHistoryValid_ = tracedReflections;
+    reflectionHistorySceneIndex_ = scene.descriptorIndex;
+    ++reflectionFrameIndex_;
 
     VkPresentInfoKHR present{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     present.waitSemaphoreCount = 1;
@@ -3434,6 +3635,7 @@ RendererMetrics VulkanContext::metrics() const {
     result.gpuFrameMilliseconds = gpuFrameSamples_;
     result.visibilityMilliseconds = visibilitySamples_;
     result.pbrShadowMilliseconds = pbrShadowSamples_;
+    result.reflectionMilliseconds = reflectionSamples_;
     result.transparentMilliseconds = transparentSamples_;
     result.exposureMilliseconds = exposureSamples_;
     result.smaaMilliseconds = smaaSamples_;
@@ -4962,10 +5164,14 @@ std::expected<SceneBinding, RendererError> VulkanContext::uploadSceneCache(Prepa
                 .count();
     }
 
-    const SceneBinding binding{
-        scene.descriptorIndex, scene.rayTracingDescriptorIndex,   scene.transparentSortDescriptorIndex,
-        scene.meshletCount,    scene.transparentSortBuffer, scene.center,
-        scene.halfExtent};
+    const SceneBinding binding{.descriptorIndex = scene.descriptorIndex,
+                               .tlasAddress = scene.tlasAddress,
+                               .tlasInstanceCount = scene.tlasInstanceCount,
+                               .transparentSortDescriptorIndex = scene.transparentSortDescriptorIndex,
+                               .meshletCount = scene.meshletCount,
+                               .transparentSortBuffer = scene.transparentSortBuffer,
+                               .center = scene.center,
+                               .halfExtent = scene.halfExtent};
     {
         std::lock_guard sceneLock(sceneMutex_);
         scenes_.push_back(std::move(scene));
@@ -5822,27 +6028,10 @@ std::expected<void, RendererError> VulkanContext::buildSceneAccelerationStructur
             createInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
             operation = vkCreateAccelerationStructureKHR(device_, &createInfo, nullptr, &scene.tlas.handle);
         }
-        // Shaders reach the TLAS through a small storage buffer holding its device address
-        // instead of an acceleration-structure heap descriptor. Slang lowers heap-indexed
-        // RaytracingAccelerationStructure loads to an 8-byte-strided view of the heap that does
-        // not follow the unified descriptor stride, so traversal would read unrelated bytes.
-        if (operation == VK_SUCCESS) {
-            VkBufferCreateInfo constantsInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-            constantsInfo.size = sizeof(RayTracingConstants);
-            constantsInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                                  VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-            constantsInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-            operation = vmaCreateBuffer(allocator_, &constantsInfo, &deviceAllocationInfo,
-                                        &scene.rayTracingBuffer, &scene.rayTracingAllocation, nullptr);
-            if (operation == VK_SUCCESS) {
-                nameObject(device_, VK_OBJECT_TYPE_BUFFER, scene.rayTracingBuffer, "Ray-tracing constants");
-            }
-        }
         VkBuffer instanceStaging{VK_NULL_HANDLE};
         VmaAllocation instanceStagingAllocation{VK_NULL_HANDLE};
         VmaAllocationInfo instanceMapped{};
-        const VkDeviceSize constantsOffset = alignUp(instanceBytes, alignof(RayTracingConstants));
-        stagingInfo.size = constantsOffset + sizeof(RayTracingConstants);
+        stagingInfo.size = instanceBytes;
         if (operation == VK_SUCCESS) {
             operation = vmaCreateBuffer(allocator_, &stagingInfo, &hostAllocationInfo, &instanceStaging,
                                         &instanceStagingAllocation, &instanceMapped);
@@ -5855,12 +6044,11 @@ std::expected<void, RendererError> VulkanContext::buildSceneAccelerationStructur
             VkAccelerationStructureDeviceAddressInfoKHR asAddressInfo{
                 VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};
             asAddressInfo.accelerationStructure = scene.tlas.handle;
-            RayTracingConstants constants{};
-            constants.tlasAddress = vkGetAccelerationStructureDeviceAddressKHR(device_, &asAddressInfo);
-            constants.instanceCount = instanceCount;
-            std::memcpy(static_cast<std::byte*>(instanceMapped.pMappedData) + constantsOffset, &constants,
-                        sizeof(constants));
-            if (constants.tlasAddress == 0) {
+            // Shaders reach the TLAS through this address in FrameConstants rather than an
+            // acceleration-structure heap descriptor (see ray_tracing.slang).
+            scene.tlasAddress = vkGetAccelerationStructureDeviceAddressKHR(device_, &asAddressInfo);
+            scene.tlasInstanceCount = instanceCount;
+            if (scene.tlasAddress == 0) {
                 operation = VK_ERROR_VALIDATION_FAILED_EXT;
             }
             if (operation == VK_SUCCESS) {
@@ -5893,25 +6081,15 @@ std::expected<void, RendererError> VulkanContext::buildSceneAccelerationStructur
             VkCommandBufferBeginInfo beginInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
             beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             operation = vkBeginCommandBuffer(commandBuffer, &beginInfo);
-            std::array<VkBufferCopy2, 2> copyRegions{};
-            copyRegions[0].sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2;
-            copyRegions[0].size = instanceBytes;
+            VkBufferCopy2 copyRegion{VK_STRUCTURE_TYPE_BUFFER_COPY_2};
+            copyRegion.size = instanceBytes;
             VkCopyBufferInfo2 instanceCopy{VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2};
             instanceCopy.srcBuffer = instanceStaging;
             instanceCopy.dstBuffer = scene.rtInstanceBuffer;
             instanceCopy.regionCount = 1;
-            instanceCopy.pRegions = &copyRegions[0];
+            instanceCopy.pRegions = &copyRegion;
             vkCmdCopyBuffer2(commandBuffer, &instanceCopy);
-            copyRegions[1].sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2;
-            copyRegions[1].srcOffset = constantsOffset;
-            copyRegions[1].size = sizeof(RayTracingConstants);
-            VkCopyBufferInfo2 constantsCopy{VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2};
-            constantsCopy.srcBuffer = instanceStaging;
-            constantsCopy.dstBuffer = scene.rayTracingBuffer;
-            constantsCopy.regionCount = 1;
-            constantsCopy.pRegions = &copyRegions[1];
-            vkCmdCopyBuffer2(commandBuffer, &constantsCopy);
-            std::array<VkBufferMemoryBarrier2, 2> barriers{};
+            std::array<VkBufferMemoryBarrier2, 1> barriers{};
             barriers[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
             barriers[0].srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
             barriers[0].srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
@@ -5921,11 +6099,6 @@ std::expected<void, RendererError> VulkanContext::buildSceneAccelerationStructur
             barriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             barriers[0].buffer = scene.rtInstanceBuffer;
             barriers[0].size = VK_WHOLE_SIZE;
-            barriers[1] = barriers[0];
-            barriers[1].dstStageMask =
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
-            barriers[1].dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
-            barriers[1].buffer = scene.rayTracingBuffer;
             // Compacted BLAS copies completed in an earlier graphics submission.
             // Make those writes available before the TLAS build dereferences the
             // instance addresses. Queue submission order alone is not a memory
@@ -5966,16 +6139,6 @@ std::expected<void, RendererError> VulkanContext::buildSceneAccelerationStructur
         if (instanceStaging != VK_NULL_HANDLE) {
             vmaDestroyBuffer(allocator_, instanceStaging, instanceStagingAllocation);
         }
-        if (operation == VK_SUCCESS) {
-            auto descriptor = uploadBufferDescriptor(scene.rayTracingBuffer, sizeof(RayTracingConstants),
-                                                     "Upload ray-tracing constants descriptor");
-            if (descriptor) {
-                scene.rayTracingDescriptor = descriptor->first;
-                scene.rayTracingDescriptorIndex = descriptor->second;
-            } else {
-                operation = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-            }
-        }
     }
 
     if (compactQuery != VK_NULL_HANDLE) {
@@ -6015,10 +6178,8 @@ std::expected<void, RendererError> VulkanContext::buildSceneAccelerationStructur
             vmaDestroyBuffer(allocator_, scene.rtInstanceBuffer, scene.rtInstanceAllocation);
             scene.rtInstanceBuffer = VK_NULL_HANDLE;
         }
-        if (scene.rayTracingBuffer != VK_NULL_HANDLE) {
-            vmaDestroyBuffer(allocator_, scene.rayTracingBuffer, scene.rayTracingAllocation);
-            scene.rayTracingBuffer = VK_NULL_HANDLE;
-        }
+        scene.tlasAddress = 0;
+        scene.tlasInstanceCount = 0;
         if (scene.rtGeometryBuffer != VK_NULL_HANDLE) {
             vmaDestroyBuffer(allocator_, scene.rtGeometryBuffer, scene.rtGeometryAllocation);
             scene.rtGeometryBuffer = VK_NULL_HANDLE;
@@ -6408,6 +6569,14 @@ void VulkanContext::shutdown() {
         }
         destroySwapchain();
         for (FrameState& frame : frames_) {
+            if (frame.frameConstants != VK_NULL_HANDLE && allocator_ != VK_NULL_HANDLE) {
+                vmaDestroyBuffer(allocator_, frame.frameConstants, frame.frameConstantsAllocation);
+                frame.frameConstants = VK_NULL_HANDLE;
+            }
+            if (frame.frameConstantsDescriptor.size != 0 && resourceArena_) {
+                [[maybe_unused]] const bool retired = resourceArena_->retire(frame.frameConstantsDescriptor, 0);
+                frame.frameConstantsDescriptor = {};
+            }
             if (frame.exposureReadback != VK_NULL_HANDLE && allocator_ != VK_NULL_HANDLE) {
                 vmaDestroyBuffer(allocator_, frame.exposureReadback, frame.exposureReadbackAllocation);
             }
@@ -6503,6 +6672,13 @@ void VulkanContext::shutdown() {
             vkDestroyShaderEXT(device_, presentFragmentShader_, nullptr);
             presentFragmentShader_ = VK_NULL_HANDLE;
         }
+        for (VkShaderEXT* shader : {&reflectionTraceShader_, &reflectionTemporalShader_, &reflectionFilterShader_,
+                                    &reflectionCompositeShader_}) {
+            if (*shader != VK_NULL_HANDLE) {
+                vkDestroyShaderEXT(device_, *shader, nullptr);
+                *shader = VK_NULL_HANDLE;
+            }
+        }
         if (allocator_ != VK_NULL_HANDLE) {
             for (const RetiredImageView& retired : retiredImageViews_) {
                 if (retired.view != VK_NULL_HANDLE) {
@@ -6540,9 +6716,6 @@ void VulkanContext::shutdown() {
                     vmaDestroyBuffer(allocator_, scene.transparentSortBuffer,
                                      scene.transparentSortAllocation);
                 }
-                if (scene.rayTracingDescriptor.size != 0 && resourceArena_) {
-                    [[maybe_unused]] const bool retired = resourceArena_->retire(scene.rayTracingDescriptor, 0);
-                }
                 if (scene.tlas.handle != VK_NULL_HANDLE) {
                     vkDestroyAccelerationStructureKHR(device_, scene.tlas.handle, nullptr);
                 }
@@ -6562,9 +6735,6 @@ void VulkanContext::shutdown() {
                 }
                 if (scene.rtInstanceBuffer != VK_NULL_HANDLE) {
                     vmaDestroyBuffer(allocator_, scene.rtInstanceBuffer, scene.rtInstanceAllocation);
-                }
-                if (scene.rayTracingBuffer != VK_NULL_HANDLE) {
-                    vmaDestroyBuffer(allocator_, scene.rayTracingBuffer, scene.rayTracingAllocation);
                 }
                 for (GpuTexture& texture : scene.textures) {
                     if (texture.view != VK_NULL_HANDLE) {
@@ -6661,6 +6831,7 @@ void VulkanContext::shutdown() {
     gpuFrameSamples_.clear();
     visibilitySamples_.clear();
     pbrShadowSamples_.clear();
+    reflectionSamples_.clear();
     transparentSamples_.clear();
     exposureSamples_.clear();
     smaaSamples_.clear();

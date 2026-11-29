@@ -273,6 +273,13 @@ std::expected<void, RendererError> Renderer::initialize(SDL_Window* window, cons
         return std::unexpected(
             RendererError{RendererErrorCode::InvalidConfiguration, "sun direction must be non-zero"});
     }
+    if (config.reflections.maximumHistoryFrames == 0 || config.reflections.maximumHistoryFrames > 256 ||
+        !std::isfinite(config.reflections.fireflyLuminance) || config.reflections.fireflyLuminance <= 0.0F ||
+        !std::isfinite(config.reflections.historyClampSigma) || config.reflections.historyClampSigma <= 0.0F) {
+        return std::unexpected(RendererError{
+            RendererErrorCode::InvalidConfiguration,
+            "reflection history must be 1-256 frames and the firefly and clamp limits must be positive"});
+    }
     if (config.environment.path) {
         std::string extension = config.environment.path->extension().string();
         std::ranges::transform(extension, extension.begin(),

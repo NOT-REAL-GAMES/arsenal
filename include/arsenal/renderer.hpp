@@ -45,6 +45,19 @@ struct DirectionalLightConfig {
     bool rayTracedShadows{true};
 };
 
+// Stochastic glossy reflections: one GGX-sampled ray per pixel against the scene TLAS, denoised
+// temporally and spatially. When disabled, specular IBL comes from the prefiltered cubemap.
+struct ReflectionConfig {
+    bool rayTraced{true};
+    // Upper bound on accumulated frames for fully rough surfaces; smoother surfaces use fewer
+    // so reflections follow camera motion with less lag.
+    std::uint32_t maximumHistoryFrames{32};
+    // Luminance above which a single reflection sample is scaled down, suppressing fireflies.
+    float fireflyLuminance{64.0F};
+    // History is clamped to this many standard deviations around the local sample mean.
+    float historyClampSigma{1.5F};
+};
+
 struct AssetStreamingConfig {
     std::uint32_t workerThreads{};
     std::uint64_t stagingBytes{256ULL * 1024ULL * 1024ULL};
@@ -65,6 +78,7 @@ struct RendererConfig {
     EnvironmentConfig environment;
     ExposureConfig exposure;
     DirectionalLightConfig sun;
+    ReflectionConfig reflections;
     AssetStreamingConfig streaming;
 };
 
@@ -198,6 +212,7 @@ struct RendererMetrics {
     std::vector<double> gpuFrameMilliseconds;
     std::vector<double> visibilityMilliseconds;
     std::vector<double> pbrShadowMilliseconds;
+    std::vector<double> reflectionMilliseconds;
     std::vector<double> transparentMilliseconds;
     std::vector<double> exposureMilliseconds;
     std::vector<double> smaaMilliseconds;

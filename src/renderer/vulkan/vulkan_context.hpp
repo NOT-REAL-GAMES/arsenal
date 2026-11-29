@@ -33,19 +33,41 @@ namespace arsenal::vulkan {
 
 enum class TextureSemantic : std::uint8_t { Linear, Srgb, Normal };
 
-// Mirrors RayTracingConstants in assets/shaders/ray_tracing.slang. Shaders reach the
-// TLAS through this buffer rather than an acceleration-structure heap descriptor.
-struct RayTracingConstants {
+// Mirrors FrameConstants in assets/shaders/ray_tracing.slang. One host-written copy exists per
+// frame in flight because push data is already at the 256-byte device limit. Shaders reach the
+// TLAS through its address here rather than an acceleration-structure heap descriptor.
+struct FrameConstants {
     std::uint64_t tlasAddress{};
     std::uint32_t instanceCount{};
-    std::uint32_t reserved{};
+    std::uint32_t flags{};
+    std::array<float, 16> previousViewProjection{};
+    // xyz: previous camera position. w: angle subtended by one pixel, in radians.
+    std::array<float, 4> previousCameraPositionPixelSpread{};
+    std::uint32_t frameIndex{};
+    std::uint32_t reflectionGuide{};
+    std::uint32_t previousReflectionGuide{};
+    std::uint32_t specularAlbedo{};
+    std::uint32_t reflectionRadiance{};
+    std::uint32_t reflectionHistory{};
+    std::uint32_t previousReflectionHistory{};
+    std::uint32_t reflectionFiltered{};
+    // x: maximum history frames, y: firefly luminance clamp, z: history clamp sigma.
+    std::array<float, 4> reflectionParameters{};
 };
-static_assert(sizeof(RayTracingConstants) == 16);
+static_assert(sizeof(FrameConstants) == 144);
+static_assert(offsetof(FrameConstants, previousViewProjection) == 16);
+static_assert(offsetof(FrameConstants, previousCameraPositionPixelSpread) == 80);
+static_assert(offsetof(FrameConstants, frameIndex) == 96);
+static_assert(offsetof(FrameConstants, reflectionParameters) == 128);
+
+inline constexpr std::uint32_t kFrameFlagRayTracedReflections = 1U;
+inline constexpr std::uint32_t kFrameFlagReflectionHistoryValid = 2U;
 
 struct SceneBinding {
     std::uint32_t descriptorIndex{};
-    // Storage-buffer descriptor for the scene's RayTracingConstants; 0 when the scene has no TLAS.
-    std::uint32_t rayTracingDescriptorIndex{};
+    // Device address of the scene TLAS; 0 when the scene has none.
+    std::uint64_t tlasAddress{};
+    std::uint32_t tlasInstanceCount{};
     std::uint32_t transparentSortDescriptorIndex{};
     std::uint32_t meshletCount{};
     VkBuffer transparentSortBuffer{VK_NULL_HANDLE};
@@ -132,6 +154,11 @@ class VulkanContext {
         VkBuffer exposureReadback{VK_NULL_HANDLE};
         VmaAllocation exposureReadbackAllocation{VK_NULL_HANDLE};
         void* exposureReadbackMapped{};
+        VkBuffer frameConstants{VK_NULL_HANDLE};
+        VmaAllocation frameConstantsAllocation{VK_NULL_HANDLE};
+        void* frameConstantsMapped{};
+        HeapAllocation frameConstantsDescriptor;
+        std::uint32_t frameConstantsDescriptorIndex{};
         std::uint64_t completionValue{};
         bool timestampsPending{};
         bool exposurePending{};
@@ -154,6 +181,12 @@ class VulkanContext {
         TargetImage opaqueHdr;
         TargetImage smaaEdgesResolved;
         TargetImage smaaWeights;
+        // Ray-traced reflection inputs and denoiser state; always in VK_IMAGE_LAYOUT_GENERAL.
+        TargetImage reflectionGuide;
+        TargetImage specularAlbedo;
+        TargetImage reflectionRadiance;
+        TargetImage reflectionHistory;
+        TargetImage reflectionFiltered;
         bool initialized{};
     };
     struct DescriptorBootstrap {
@@ -225,10 +258,8 @@ class VulkanContext {
         std::uint32_t transparentSortDescriptorIndex{};
         std::vector<AccelerationStructure> blas;
         AccelerationStructure tlas;
-        VkBuffer rayTracingBuffer{VK_NULL_HANDLE};
-        VmaAllocation rayTracingAllocation{VK_NULL_HANDLE};
-        HeapAllocation rayTracingDescriptor;
-        std::uint32_t rayTracingDescriptorIndex{};
+        std::uint64_t tlasAddress{};
+        std::uint32_t tlasInstanceCount{};
     };
     struct FreeLookCameraState {
         std::array<float, 3> position{};
@@ -332,6 +363,10 @@ class VulkanContext {
     VkShaderEXT smaaNeighborhoodShader_{VK_NULL_HANDLE};
     VkShaderEXT presentMeshShader_{VK_NULL_HANDLE};
     VkShaderEXT presentFragmentShader_{VK_NULL_HANDLE};
+    VkShaderEXT reflectionTraceShader_{VK_NULL_HANDLE};
+    VkShaderEXT reflectionTemporalShader_{VK_NULL_HANDLE};
+    VkShaderEXT reflectionFilterShader_{VK_NULL_HANDLE};
+    VkShaderEXT reflectionCompositeShader_{VK_NULL_HANDLE};
     ExposureResources exposure_;
     EnvironmentResources environment_;
     RendererConfig config_;
@@ -372,6 +407,7 @@ class VulkanContext {
     std::vector<double> gpuFrameSamples_;
     std::vector<double> visibilitySamples_;
     std::vector<double> pbrShadowSamples_;
+    std::vector<double> reflectionSamples_;
     std::vector<double> transparentSamples_;
     std::vector<double> exposureSamples_;
     std::vector<double> smaaSamples_;
@@ -384,6 +420,12 @@ class VulkanContext {
     bool smokeDispatched_{};
     bool exposureStateInitialized_{};
     float exposureEv_{};
+    // Camera and history state carried between frames for reflection reprojection.
+    std::array<float, 16> previousViewProjection_{};
+    std::array<float, 3> previousCameraPosition_{};
+    std::uint32_t reflectionHistorySceneIndex_{};
+    std::uint32_t reflectionFrameIndex_{};
+    bool reflectionHistoryValid_{};
 };
 
 } // namespace arsenal::vulkan

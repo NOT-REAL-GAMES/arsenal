@@ -95,7 +95,32 @@ arsenal_add_slang_shader(arsenal_shader_visibility_fragment
 arsenal_add_slang_shader(arsenal_shader_pbr_compute
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/pbr.slang" compute main
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/proxima_ggx.slang"
-    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/ray_tracing.slang")
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/ray_tracing.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/scene_common.slang")
+arsenal_add_slang_shader(arsenal_shader_reflection_trace
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/reflection_trace.slang" compute main
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/proxima_ggx.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/ray_tracing.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/scene_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/reflection_common.slang")
+arsenal_add_slang_shader(arsenal_shader_reflection_temporal
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/reflection_temporal.slang" compute main
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/proxima_ggx.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/ray_tracing.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/scene_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/reflection_common.slang")
+arsenal_add_slang_shader(arsenal_shader_reflection_filter
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/reflection_filter.slang" compute main
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/proxima_ggx.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/ray_tracing.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/scene_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/reflection_common.slang")
+arsenal_add_slang_shader(arsenal_shader_reflection_composite
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/reflection_composite.slang" compute main
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/proxima_ggx.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/ray_tracing.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/scene_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/reflection_common.slang")
 arsenal_add_slang_shader(arsenal_shader_transparent_sort
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/transparent_sort.slang" compute main)
 arsenal_add_slang_shader(arsenal_shader_forward_task
@@ -140,7 +165,11 @@ if(TARGET arsenal_shader_smoke
    AND TARGET arsenal_shader_smaa_weights
    AND TARGET arsenal_shader_smaa_neighborhood
    AND TARGET arsenal_shader_present_mesh
-   AND TARGET arsenal_shader_present_fragment)
+   AND TARGET arsenal_shader_present_fragment
+   AND TARGET arsenal_shader_reflection_trace
+   AND TARGET arsenal_shader_reflection_temporal
+   AND TARGET arsenal_shader_reflection_filter
+   AND TARGET arsenal_shader_reflection_composite)
     add_dependencies(arsenal
         arsenal_shader_smoke
         arsenal_shader_visibility_mesh
@@ -159,7 +188,11 @@ if(TARGET arsenal_shader_smoke
         arsenal_shader_smaa_weights
         arsenal_shader_smaa_neighborhood
         arsenal_shader_present_mesh
-        arsenal_shader_present_fragment)
+        arsenal_shader_present_fragment
+        arsenal_shader_reflection_trace
+        arsenal_shader_reflection_temporal
+        arsenal_shader_reflection_filter
+        arsenal_shader_reflection_composite)
 endif()
 
 if(ARSENAL_BUILD_TESTS)

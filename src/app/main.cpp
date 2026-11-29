@@ -387,6 +387,7 @@ int main(int argc, char** argv) {
                << "  \"gpuPassMilliseconds\": {\n"
                << "    \"visibilityP95\": " << percentile(metrics.visibilityMilliseconds, 0.95) << ",\n"
                << "    \"pbrAndRayShadowP95\": " << percentile(metrics.pbrShadowMilliseconds, 0.95) << ",\n"
+               << "    \"rayTracedReflectionsP95\": " << percentile(metrics.reflectionMilliseconds, 0.95) << ",\n"
                << "    \"transparentP95\": " << percentile(metrics.transparentMilliseconds, 0.95) << ",\n"
                << "    \"exposureP95\": " << percentile(metrics.exposureMilliseconds, 0.95) << ",\n"
                << "    \"smaaP95\": " << percentile(metrics.smaaMilliseconds, 0.95) << ",\n"
