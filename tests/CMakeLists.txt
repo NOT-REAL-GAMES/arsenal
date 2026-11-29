@@ -3,6 +3,7 @@ add_executable(arsenal_tests
     descriptor_heap_allocator_test.cpp
     dynamic_resolution_test.cpp
     environment_cache_test.cpp
+    fps_counter_test.cpp
     frame_pipeline_test.cpp
     gltf_cooker_test.cpp
     handles_test.cpp

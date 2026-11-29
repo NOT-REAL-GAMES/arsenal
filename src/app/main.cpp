@@ -1,3 +1,4 @@
+#include "app/fps_counter.hpp"
 #include "arsenal/renderer.hpp"
 #include "platform/cli.hpp"
 
@@ -7,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -154,6 +156,23 @@ int main(int argc, char** argv) {
     std::uint32_t renderedFrames{};
     std::optional<arsenal::SceneLoadStage> reportedLoadStage;
     std::vector<double> framePacingMilliseconds;
+    arsenal::app::FpsCounter fpsCounter;
+    std::optional<arsenal::app::FpsCounter::Sample> displayedFps;
+    std::string titleStatus;
+    const auto refreshTitle = [&] {
+        if (options->headless) {
+            return;
+        }
+        std::string title = "Arsenal";
+        if (!titleStatus.empty()) {
+            title += " - " + titleStatus;
+        }
+        if (displayedFps) {
+            title += std::format(" - {:.0f} FPS ({:.2f} ms)", displayedFps->framesPerSecond,
+                                 displayedFps->averageFrameMilliseconds);
+        }
+        SDL_SetWindowTitle(window, title.c_str());
+    };
     auto previousFrameStart = std::chrono::steady_clock::now();
     while (running && (options->frames == 0 || renderedFrames < options->frames)) {
         const auto frameStart = std::chrono::steady_clock::now();
@@ -165,6 +184,10 @@ int main(int argc, char** argv) {
                 std::chrono::duration<double, std::milli>(frameStart - previousFrameStart).count());
         }
         previousFrameStart = frameStart;
+        if (const auto fps = fpsCounter.tick(frameStart)) {
+            displayedFps = fps;
+            refreshTitle();
+        }
         bool cameraCut = false;
         float yawDeltaRadians = 0.0F;
         float pitchDeltaRadians = 0.0F;
@@ -219,9 +242,9 @@ int main(int argc, char** argv) {
             if (!reportedLoadStage || *reportedLoadStage != status->stage) {
                 reportedLoadStage = status->stage;
                 spdlog::info("Scene load: {} ({:.0f}%)", status->message, status->progress * 100.0F);
-                if (!options->headless && !status->isComplete()) {
-                    const std::string title = "Arsenal - " + status->message;
-                    SDL_SetWindowTitle(window, title.c_str());
+                if (!status->isComplete()) {
+                    titleStatus = status->message;
+                    refreshTitle();
                 }
             }
             if (status->isPlayable() && !sceneReady) {
@@ -232,7 +255,8 @@ int main(int argc, char** argv) {
             }
             if (status->stage == arsenal::SceneLoadStage::Ready) {
                 sceneLoadComplete = true;
-                SDL_SetWindowTitle(window, "Arsenal");
+                titleStatus.clear();
+                refreshTitle();
                 if (status->residentPages == status->totalPages) {
                     spdlog::info("Scene is fully resident");
                 } else {
