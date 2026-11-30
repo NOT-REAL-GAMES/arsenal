@@ -245,8 +245,8 @@ void appendDataSource(std::vector<std::byte>& destination, const fastgltf::DataS
     }
     const auto identity = std::as_bytes(std::span{kCookerIdentity.data(), kCookerIdentity.size()});
     bytes.insert(bytes.end(), identity.begin(), identity.end());
-    const std::array<std::uint32_t, 3> settings{options.maximumMeshletVertices,
-                                                options.maximumMeshletTriangles, options.maximumLods};
+    const std::array<std::uint32_t, 4> settings{options.maximumMeshletVertices, options.maximumMeshletTriangles,
+                                                options.maximumLods, options.strictAlpha ? 1U : 0U};
     appendBytes(bytes, settings);
     return digest(bytes);
 }
@@ -1434,6 +1434,88 @@ buildSceneChunk(const fastgltf::Asset& asset, const GeometryData& geometry) {
     return bytes;
 }
 
+// Exporters often write foliage cards as OPAQUE with a cut-out base colour texture; glTF then says
+// to ignore alpha, which draws every card as a dark square. A base colour texture with at least a
+// quarter of its texels under half alpha only makes sense alpha-tested, so such materials become
+// MASK at 0.5 (Sunshaft applies the same rule). Returns the names of the materials changed.
+[[nodiscard]] std::expected<std::vector<std::string>, std::string>
+promoteCutoutMaterials(fastgltf::Asset& asset, std::uint32_t requestedWorkerCount) {
+    std::vector<std::size_t> imageOf(asset.materials.size(), std::numeric_limits<std::size_t>::max());
+    std::vector<bool> wanted(asset.images.size());
+    for (std::size_t index = 0; index < asset.materials.size(); ++index) {
+        const fastgltf::Material& material = asset.materials[index];
+        if (material.alphaMode != fastgltf::AlphaMode::Opaque || !material.pbrData.baseColorTexture ||
+            material.pbrData.baseColorFactor[3] <= 0.0F) {
+            continue;
+        }
+        const std::size_t textureIndex = material.pbrData.baseColorTexture->textureIndex;
+        if (textureIndex >= asset.textures.size()) {
+            continue;
+        }
+        const fastgltf::Texture& texture = asset.textures[textureIndex];
+        const auto imageIndex = texture.basisuImageIndex ? texture.basisuImageIndex : texture.imageIndex;
+        if (!imageIndex || *imageIndex >= asset.images.size()) {
+            continue;
+        }
+        imageOf[index] = *imageIndex;
+        wanted[*imageIndex] = true;
+    }
+
+    std::vector<double> clearFraction(asset.images.size());
+    std::vector<std::string> errors(asset.images.size());
+    std::atomic_size_t nextImage{};
+    const std::uint32_t workerCount = std::min<std::uint32_t>(
+        resolveWorkerCount(requestedWorkerCount), std::max(1U, static_cast<std::uint32_t>(asset.images.size())));
+    {
+        std::vector<std::jthread> workers;
+        workers.reserve(workerCount);
+        for (std::uint32_t worker = 0; worker < workerCount; ++worker) {
+            workers.emplace_back([&] {
+                for (std::size_t imageIndex; (imageIndex = nextImage.fetch_add(1, std::memory_order_relaxed)) <
+                                             asset.images.size();) {
+                    if (!wanted[imageIndex]) {
+                        continue;
+                    }
+                    auto copied = copyImage(asset, asset.images[imageIndex]);
+                    if (!copied) {
+                        errors[imageIndex] = copied.error();
+                        continue;
+                    }
+                    auto decoded = decodeImageRgba8(copied->first);
+                    if (!decoded) {
+                        errors[imageIndex] = std::string{decoded.error()};
+                        continue;
+                    }
+                    const std::size_t texels = decoded->rgba8.size() / 4U;
+                    std::size_t clear = 0;
+                    for (std::size_t texel = 0; texel < texels; ++texel) {
+                        clear += std::to_integer<std::uint8_t>(decoded->rgba8[texel * 4U + 3U]) < 128U;
+                    }
+                    clearFraction[imageIndex] = texels == 0 ? 0.0 : static_cast<double>(clear) / static_cast<double>(texels);
+                }
+            });
+        }
+    }
+    for (std::size_t imageIndex = 0; imageIndex < errors.size(); ++imageIndex) {
+        if (!errors[imageIndex].empty()) {
+            return std::unexpected("image " + std::to_string(imageIndex) + ": " + errors[imageIndex]);
+        }
+    }
+
+    std::vector<std::string> promoted;
+    for (std::size_t index = 0; index < asset.materials.size(); ++index) {
+        if (imageOf[index] == std::numeric_limits<std::size_t>::max() || clearFraction[imageOf[index]] < 0.25) {
+            continue;
+        }
+        fastgltf::Material& material = asset.materials[index];
+        material.alphaMode = fastgltf::AlphaMode::Mask;
+        material.alphaCutoff = 0.5F;
+        promoted.push_back(material.name.empty() ? "material " + std::to_string(index)
+                                                 : std::string{material.name});
+    }
+    return promoted;
+}
+
 } // namespace
 
 std::expected<CookResult, std::string> cookGltf(const std::filesystem::path& input,
@@ -1507,8 +1589,18 @@ std::expected<CookResult, std::string> cookGltf(const std::filesystem::path& inp
         if (current && current->header.sourceHash == sourceHash) {
             return CookResult{.cacheHit = true,
                               .sourceHash = sourceHash,
-                              .totalMilliseconds = elapsedMilliseconds(totalStarted)};
+                              .totalMilliseconds = elapsedMilliseconds(totalStarted),
+                              .alphaTestedMaterials = {}};
         }
+    }
+
+    std::vector<std::string> alphaTestedMaterials;
+    if (!options.strictAlpha) {
+        auto promoted = promoteCutoutMaterials(asset, options.workerThreads);
+        if (!promoted) {
+            return std::unexpected(std::move(promoted.error()));
+        }
+        alphaTestedMaterials = std::move(*promoted);
     }
 
     const auto geometryStarted = std::chrono::steady_clock::now();
@@ -1570,7 +1662,8 @@ std::expected<CookResult, std::string> cookGltf(const std::filesystem::path& inp
                       .geometryMilliseconds = geometryMilliseconds,
                       .textureMilliseconds = textureMilliseconds,
                       .writeMilliseconds = writeMilliseconds,
-                      .totalMilliseconds = elapsedMilliseconds(totalStarted)};
+                      .totalMilliseconds = elapsedMilliseconds(totalStarted),
+                      .alphaTestedMaterials = std::move(alphaTestedMaterials)};
 }
 
 } // namespace arsenal::assets

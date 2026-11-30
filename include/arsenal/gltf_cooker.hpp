@@ -6,6 +6,7 @@
 #include <expected>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 namespace arsenal::assets {
 
@@ -16,6 +17,10 @@ struct CookOptions {
     std::uint32_t maximumMeshletVertices{64};
     std::uint32_t maximumMeshletTriangles{124};
     std::uint32_t maximumLods{6};
+    // OPAQUE materials whose base colour texture is mostly transparent are alpha-tested at 0.5
+    // (exporters often drop alphaMode on foliage cards, which would draw them as black squares).
+    // strictAlpha keeps glTF's rule that OPAQUE ignores alpha.
+    bool strictAlpha{};
 };
 
 struct CookResult {
@@ -30,6 +35,8 @@ struct CookResult {
     double textureMilliseconds{};
     double writeMilliseconds{};
     double totalMilliseconds{};
+    // Names of OPAQUE materials the cooker alpha-tests because their texture is a cut-out.
+    std::vector<std::string> alphaTestedMaterials;
 };
 
 [[nodiscard]] std::expected<CookResult, std::string> cookGltf(const std::filesystem::path& input,

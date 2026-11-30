@@ -10,7 +10,7 @@ namespace {
 
 void printHelp() {
     std::cout << "Usage: arsenal_cook <scene.gltf|scene.glb> --output <cache.arse> "
-                 "[--force] [--workers N]\n";
+                 "[--force] [--workers N] [--strict-alpha]\n";
 }
 
 } // namespace
@@ -28,11 +28,14 @@ int main(int argc, char** argv) {
     const std::filesystem::path input{argv[1]};
     std::filesystem::path output;
     bool force{};
+    bool strictAlpha{};
     std::uint32_t workerThreads{};
     for (int index = 2; index < argc; ++index) {
         const std::string_view argument{argv[index]};
         if (argument == "--output" && index + 1 < argc) {
             output = argv[++index];
+        } else if (argument == "--strict-alpha") {
+            strictAlpha = true;
         } else if (argument == "--force") {
             force = true;
         } else if (argument == "--workers" && index + 1 < argc) {
@@ -57,7 +60,7 @@ int main(int argc, char** argv) {
     }
 
     const auto result =
-        arsenal::assets::cookGltf(input, output, {.force = force, .workerThreads = workerThreads});
+        arsenal::assets::cookGltf(input, output, {.force = force, .workerThreads = workerThreads, .strictAlpha = strictAlpha});
     if (!result) {
         std::cerr << result.error() << '\n';
         return 1;
@@ -75,5 +78,13 @@ int main(int argc, char** argv) {
               << " ms total: " << result->geometryMilliseconds << " ms geometry, "
               << result->textureMilliseconds << " ms textures, " << result->writeMilliseconds
               << " ms write)\n";
+    if (!result->alphaTestedMaterials.empty()) {
+        std::cout << "alpha-tested " << result->alphaTestedMaterials.size()
+                  << " OPAQUE materials with cut-out base colour textures (--strict-alpha keeps them opaque):";
+        for (const std::string& name : result->alphaTestedMaterials) {
+            std::cout << ' ' << name;
+        }
+        std::cout << '\n';
+    }
     return 0;
 }

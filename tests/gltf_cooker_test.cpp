@@ -23,6 +23,13 @@ constexpr std::array<std::uint8_t, 68> kPng{
     0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0xfc, 0xff, 0x1f, 0x00, 0x02, 0xeb, 0x01,
     0xf5, 0x69, 0x76, 0x55, 0xff, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};
 
+// A 1 x 1 grey-alpha PNG whose single texel is fully transparent.
+constexpr std::array<std::uint8_t, 68> kTransparentPng{
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00,
+    0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x04, 0x00, 0x00, 0x00, 0xb5, 0x1c, 0x0c, 0x02, 0x00,
+    0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0x00, 0x00, 0x02, 0x01, 0x01,
+    0x00, 0x32, 0xba, 0x2b, 0x92, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82};
+
 void writeTriangleScene(const std::filesystem::path& directory) {
     std::filesystem::create_directories(directory);
     const std::array<float, 9> positions{-1.0F, -1.0F, 0.0F, 1.0F, -1.0F, 0.0F, 0.0F, 1.0F, 0.0F};
@@ -479,4 +486,56 @@ TEST_CASE("glTF cooker expands EXT_mesh_gpu_instancing", "[gltf-cooker][instanci
     CHECK(instances[2].worldRow0[3] == 5.0F);
     CHECK(instances[3].worldRow1[3] == -7.0F);
     CHECK(instances[3].worldRow2[3] == 2.0F);
+}
+
+TEST_CASE("glTF cooker alpha-tests OPAQUE materials with cut-out textures", "[gltf-cooker][materials]") {
+    const std::filesystem::path directory =
+        std::filesystem::temp_directory_path() / "arsenal_gltf_cooker_cutout_test";
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+    writeTriangleScene(directory);
+    {
+        std::ifstream source(directory / "scene.gltf");
+        std::string json{std::istreambuf_iterator<char>{source}, std::istreambuf_iterator<char>{}};
+        const std::string mask = R"("alphaMode": "MASK",)";
+        const std::size_t at = json.find(mask);
+        REQUIRE(at != std::string::npos);
+        json.replace(at, mask.size(), R"("alphaMode": "OPAQUE",)");
+        std::ofstream gltf(directory / "scene.gltf", std::ios::binary | std::ios::trunc);
+        gltf << json;
+        std::ofstream image(directory / "scene.png", std::ios::binary | std::ios::trunc);
+        image.write(reinterpret_cast<const char*>(kTransparentPng.data()),
+                    static_cast<std::streamsize>(kTransparentPng.size()));
+        REQUIRE(image.good());
+    }
+
+    const auto readMaterial = [](const std::filesystem::path& output) {
+        const auto cache = arsenal::assets::inspect(output);
+        REQUIRE(cache.has_value());
+        std::ifstream stream(output, std::ios::binary);
+        stream.seekg(static_cast<std::streamoff>(cache->chunks[0].offset));
+        arsenal::assets::CookedSceneHeader sceneHeader;
+        stream.read(reinterpret_cast<char*>(&sceneHeader), sizeof(sceneHeader));
+        stream.seekg(static_cast<std::streamoff>(cache->chunks[0].offset + sceneHeader.materialOffset));
+        arsenal::assets::CookedMaterial material;
+        stream.read(reinterpret_cast<char*>(&material), sizeof(material));
+        REQUIRE(stream.good());
+        return material;
+    };
+    const auto mask = static_cast<std::uint32_t>(arsenal::assets::CookedMaterialFlags::AlphaMask);
+
+    const std::filesystem::path promotedPath = directory / "promoted.arse";
+    const auto promoted = arsenal::assets::cookGltf(directory / "scene.gltf", promotedPath, {.force = true});
+    REQUIRE(promoted.has_value());
+    REQUIRE(promoted->alphaTestedMaterials.size() == 1);
+    const auto promotedMaterial = readMaterial(promotedPath);
+    CHECK((static_cast<std::uint32_t>(promotedMaterial.flags) & mask) != 0);
+    CHECK(promotedMaterial.optical[0] == 0.5F);
+
+    const std::filesystem::path strictPath = directory / "strict.arse";
+    const auto strict =
+        arsenal::assets::cookGltf(directory / "scene.gltf", strictPath, {.force = true, .strictAlpha = true});
+    REQUIRE(strict.has_value());
+    CHECK(strict->alphaTestedMaterials.empty());
+    CHECK((static_cast<std::uint32_t>(readMaterial(strictPath).flags) & mask) == 0);
 }
