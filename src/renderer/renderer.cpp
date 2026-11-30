@@ -233,6 +233,14 @@ std::string RendererError::toJson() const {
     return stream.str();
 }
 
+bool isValidRenderScales(const RenderScaleConfig& scales) {
+    return std::ranges::all_of(std::array{scales.reflections, scales.globalIllumination, scales.shadows,
+                                          scales.refraction},
+                               [](float scale) {
+                                   return std::isfinite(scale) && scale >= kMinimumEffectScale && scale <= 1.0F;
+                               });
+}
+
 Renderer::Renderer() : impl_(std::make_unique<Impl>()) {}
 Renderer::~Renderer() = default;
 Renderer::Renderer(Renderer&&) noexcept = default;
@@ -279,6 +287,23 @@ std::expected<void, RendererError> Renderer::initialize(SDL_Window* window, cons
         return std::unexpected(RendererError{
             RendererErrorCode::InvalidConfiguration,
             "reflection history must be 1-256 frames and the firefly and clamp limits must be positive"});
+    }
+    if (!std::isfinite(config.globalIllumination.probeSpacingPixels) ||
+        config.globalIllumination.probeSpacingPixels < 4.0F || config.globalIllumination.probeSpacingPixels > 128.0F ||
+        !std::isfinite(config.globalIllumination.baseIntervalSpacings) ||
+        config.globalIllumination.baseIntervalSpacings <= 0.0F ||
+        !std::isfinite(config.globalIllumination.fireflyLuminance) ||
+        config.globalIllumination.fireflyLuminance <= 0.0F || config.globalIllumination.maximumHistoryFrames == 0 ||
+        !std::isfinite(config.globalIllumination.maximumSpecularScale) ||
+        config.globalIllumination.maximumSpecularScale < 1.0F) {
+        return std::unexpected(RendererError{
+            RendererErrorCode::InvalidConfiguration,
+            "GI probe spacing must be 4-128 pixels, the interval, firefly and history limits positive, and the "
+            "specular scale at least 1"});
+    }
+    if (!isValidRenderScales(config.scales)) {
+        return std::unexpected(RendererError{RendererErrorCode::InvalidConfiguration,
+                                             "every effect resolution scale must be between 0.125 and 1"});
     }
     if (config.environment.path) {
         std::string extension = config.environment.path->extension().string();
@@ -698,7 +723,7 @@ std::expected<void, RendererError> Renderer::render(const FrameInput& input) {
     }
     auto rendered = impl_->context.renderFrame(binding, impl_->orbitRadians, input.camera, input.wireframe,
                                                input.showEnvironment, input.cameraCut,
-                                               input.deltaSeconds, input.screenshotPath);
+                                               input.deltaSeconds, input.screenshotPath, input.overlay);
     if (rendered) {
         impl_->submittedFrameSerial.fetch_add(1, std::memory_order_release);
     }
@@ -720,6 +745,36 @@ void Renderer::resize(Extent2D extent) {
     }
     const std::uint64_t packedExtent = (static_cast<std::uint64_t>(extent.width) << 32U) | extent.height;
     impl_->pendingResize.store(packedExtent + 1U, std::memory_order_release);
+}
+
+std::expected<void, RendererError> Renderer::setRenderScales(const RenderScaleConfig& scales) {
+    if (!isValidRenderScales(scales)) {
+        return std::unexpected(RendererError{RendererErrorCode::InvalidConfiguration,
+                                             "every effect resolution scale must be between 0.125 and 1"});
+    }
+    impl_->config.scales = scales;
+    if (impl_->initialized) {
+        std::unique_lock contextLock(impl_->contextMutex);
+        impl_->context.setRenderScales(scales);
+    }
+    return {};
+}
+
+RenderScaleConfig Renderer::renderScales() const {
+    return impl_->config.scales;
+}
+
+std::expected<void, RendererError> Renderer::setOverlayAtlas(const OverlayAtlas& atlas) {
+    if (!impl_->initialized) {
+        return std::unexpected(RendererError{RendererErrorCode::RuntimeFailure, "renderer is not initialized"});
+    }
+    if (atlas.width == 0 || atlas.height == 0 || atlas.width > 4096 || atlas.height > 4096 ||
+        atlas.coverage.size() != static_cast<std::size_t>(atlas.width) * atlas.height) {
+        return std::unexpected(RendererError{RendererErrorCode::InvalidConfiguration,
+                                             "overlay atlas must be 1-4096 texels per side with one byte per texel"});
+    }
+    std::unique_lock contextLock(impl_->contextMutex);
+    return impl_->context.setOverlayAtlas(atlas);
 }
 
 void Renderer::shutdown() {

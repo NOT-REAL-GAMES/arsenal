@@ -23,17 +23,30 @@ float traceSunVisibility(ByteAddressBuffer scene, FrameConstants frame, float3 w
 
 static const uint4 kInvalidReflectionGuide = uint4(0u, 0u, 0xffffffffu, 0u);
 
-// Inputs for the ray-traced reflection passes. The guide holds the shading and geometric
-// normals, the filtered roughness, and the distance from the camera; the specular albedo is
-// the split-sum weight the denoised reflection radiance is multiplied by when composited.
-void writeReflectionInputs(FrameConstants frame, uint2 pixel, uint4 guide, float3 specularAlbedo)
+// Inputs for the ray-traced passes. The guide holds the shading and geometric normals, the
+// filtered roughness, and the distance from the camera; it is shared by reflections, split
+// radiance cascades and scaled sun shadows. The albedos are the weights their radiance is
+// multiplied by when composited.
+void writeRayTracedInputs(FrameConstants frame, uint2 pixel, uint4 guide, float3 specularAlbedo,
+                          float3 diffuseAlbedo, float3 environmentSpecular)
 {
-    if ((frame.flags & kFrameFlagRayTracedReflections) == 0u)
+    if ((frame.flags & (kFrameFlagRayTracedReflections | kFrameFlagGlobalIllumination |
+                        kFrameFlagScaledShadows)) == 0u)
         return;
     RWTexture2D<uint4> guideImage = ResourceDescriptorHeap[frame.reflectionGuide];
-    RWTexture2D<float4> albedoImage = ResourceDescriptorHeap[frame.specularAlbedo];
     guideImage[pixel] = guide;
-    albedoImage[pixel] = float4(specularAlbedo, 1.0);
+    if ((frame.flags & kFrameFlagRayTracedReflections) != 0u)
+    {
+        RWTexture2D<float4> albedoImage = ResourceDescriptorHeap[frame.specularAlbedo];
+        albedoImage[pixel] = float4(specularAlbedo, 1.0);
+    }
+    if ((frame.flags & kFrameFlagGlobalIllumination) != 0u)
+    {
+        RWTexture2D<float4> albedoImage = ResourceDescriptorHeap[frame.diffuseAlbedo];
+        albedoImage[pixel] = float4(diffuseAlbedo, 1.0);
+        RWTexture2D<float4> specularImage = ResourceDescriptorHeap[frame.environmentSpecular];
+        specularImage[pixel] = float4(environmentSpecular, 1.0);
+    }
 }
 
 [shader("compute")]
@@ -48,6 +61,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     RWTexture2D<float4> hdrImage = ResourceDescriptorHeap[pushData.hdrStorageDescriptorIndex];
     FrameConstants frame = loadFrameConstants(pushData.frameConstantsDescriptorIndex);
     bool tracedReflections = (frame.flags & kFrameFlagRayTracedReflections) != 0u;
+    bool globalIllumination = (frame.flags & kFrameFlagGlobalIllumination) != 0u;
     uint2 visibility = visibilityImage.Load(int3(pixel, 0));
     if (pushData.renderScene == 0u || visibility.x == kInvalidIndex)
     {
@@ -56,7 +70,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
                                       pushData.sunColorEnvironment.w
                                 : float3(0.0);
         hdrImage[pixel] = float4(background, 1.0);
-        writeReflectionInputs(frame, pixel, kInvalidReflectionGuide, float3(0.0));
+        writeRayTracedInputs(frame, pixel, kInvalidReflectionGuide, float3(0.0), float3(0.0), float3(0.0));
         return;
     }
 
@@ -191,7 +205,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     if ((flags & 8u) != 0u)
     {
         hdrImage[pixel] = float4(baseColor.rgb, baseColor.a);
-        writeReflectionInputs(frame, pixel, kInvalidReflectionGuide, float3(0.0));
+        writeRayTracedInputs(frame, pixel, kInvalidReflectionGuide, float3(0.0), float3(0.0), float3(0.0));
         return;
     }
     float3 view = normalize(pushData.cameraPosition.xyz - worldPosition);
@@ -226,7 +240,11 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     float3 direct = (sunBrdf.diffuse + sunBrdf.specular) * sunBrdf.noL *
                     pushData.sunColorEnvironment.rgb *
                     pushData.sunDirectionIntensity.w;
-    float sunVisibility = traceSunVisibility(scene, frame, worldPosition, geometricNormal, light);
+    // Scaled shadows are traced after this pass from the guide (sun_shadow.slang); the
+    // unshadowed sun term is left for their resolve to add.
+    bool scaledShadows = (frame.flags & kFrameFlagScaledShadows) != 0u;
+    float sunVisibility =
+        scaledShadows ? 1.0 : traceSunVisibility(scene, frame, worldPosition, geometricNormal, light);
 
     float3 reflection = reflect(-view, normal);
     float3 iblFresnel = proximaFresnelSchlick(noV, f0);
@@ -249,7 +267,10 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
         tracedReflections ? float3(0.0) : environmentRadiance(reflection, roughness) * specularWeight;
     // Traced radiance already includes the environment intensity on misses.
     float3 tracedSpecularWeight = tracedReflections ? specularWeight * occlusionStrength : float3(0.0);
-    float3 environmentDiffuse = diffuseIrradiance(normal) * diffuseColor / kPi;
+    // With split radiance cascades the diffuse irradiance is gathered and composited later.
+    float3 environmentDiffuse = globalIllumination ? float3(0.0) : diffuseIrradiance(normal) * diffuseColor / kPi;
+    float3 tracedDiffuseWeight =
+        globalIllumination ? diffuseColor / kPi * (1.0 - iblFresnel) * occlusionStrength : float3(0.0);
     float3 indirect = (environmentDiffuse * (1.0 - iblFresnel) + environmentSpecular) *
                       occlusionStrength * pushData.sunColorEnvironment.w;
     if (clearcoat > 0.0)
@@ -284,6 +305,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
                      pushData.sunDirectionIntensity.w;
         float3 coatReflection = reflect(-view, clearcoatNormal);
         tracedSpecularWeight *= 1.0 - clearcoat * proximaFresnelSchlick(coatNoV, float3(0.04));
+        tracedDiffuseWeight *= 1.0 - clearcoat * proximaFresnelSchlick(coatNoV, float3(0.04));
         indirect = indirect * (1.0 - clearcoat * proximaFresnelSchlick(coatNoV, float3(0.04))) +
                    clearcoat * environmentRadiance(coatReflection, filteredClearcoatRoughness) *
                        proximaFresnelSchlick(coatNoV, float3(0.04)) *
@@ -291,15 +313,23 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     }
     // Visibility applies to every direct-light lobe, including clearcoat.
     direct *= sunVisibility;
-    float3 color = direct + indirect + emissive;
+    // With split radiance cascades every remaining indirect term is cubemap specular; the GI
+    // composite adds it scaled by the gathered / environment irradiance ratio.
+    float3 deferredSpecular = globalIllumination ? indirect : float3(0.0);
+    if (scaledShadows)
+    {
+        RWTexture2D<float4> sunDirectImage = ResourceDescriptorHeap[frame.shadowTargets.x];
+        sunDirectImage[pixel] = float4(max(direct, 0.0), 1.0);
+    }
+    float3 color = (scaledShadows ? float3(0.0) : direct) + (globalIllumination ? float3(0.0) : indirect) + emissive;
     if (pushData.wireframe != 0u)
     {
         float edge = saturate(min(bary.x, min(bary.y, bary.z)) * 36.0);
         color = lerp(float3(0.95, 0.98, 1.0), color, edge);
     }
     hdrImage[pixel] = float4(max(color, 0.0), baseColor.a);
-    writeReflectionInputs(frame, pixel,
-                          uint4(packOctahedral(normal), packOctahedral(geometricNormal),
-                                asuint(roughness), asuint(length(worldPosition - pushData.cameraPosition.xyz))),
-                          tracedSpecularWeight);
+    writeRayTracedInputs(frame, pixel,
+                         uint4(packOctahedral(normal), packOctahedral(geometricNormal), asuint(roughness),
+                               asuint(length(worldPosition - pushData.cameraPosition.xyz))),
+                         tracedSpecularWeight, tracedDiffuseWeight, deferredSpecular);
 }

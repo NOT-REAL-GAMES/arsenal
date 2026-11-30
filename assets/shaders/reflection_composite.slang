@@ -1,7 +1,10 @@
 #include "reflection_common.slang"
 
-// Second a-trous iteration (twice the step of reflection_filter), then modulates the denoised
-// radiance by the PBR pass's split-sum specular albedo and adds it to the HDR target.
+// Modulates the denoised reflections by the PBR pass's split-sum specular albedo and adds them
+// to the HDR target, per output pixel. At full resolution this pass also runs the second a-trous
+// iteration (twice the step of reflection_filter); on a reduced grid that iteration has already
+// run there (reflection_filter, kIteration 1) and this pass takes a joint-bilateral bilinear
+// upsample against the pixel's own full-resolution surface.
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
@@ -17,7 +20,17 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     RWTexture2D<float4> filtered = ResourceDescriptorHeap[frame.reflectionFiltered];
     RWTexture2D<float4> specularAlbedo = ResourceDescriptorHeap[frame.specularAlbedo];
     RWTexture2D<float4> hdrImage = ResourceDescriptorHeap[pushData.hdrStorageDescriptorIndex];
-    float3 radiance = filterReflection(filtered, frame.reflectionGuide, pixel, surface, 2);
+    float3 radiance;
+    uint2 extent = reflectionGridExtent(frame);
+    if (extent.x == pushData.outputWidth && extent.y == pushData.outputHeight)
+    {
+        radiance = filterReflection(frame, filtered, frame.reflectionGuide, pixel, surface, 2);
+    }
+    else
+    {
+        RWTexture2D<float4> denoised = ResourceDescriptorHeap[frame.reflectionRadiance];
+        radiance = upsampleReflection(frame, denoised, frame.reflectionGuide, pixel, surface);
+    }
     float4 color = hdrImage[pixel];
     color.rgb += radiance * specularAlbedo[pixel].rgb;
     hdrImage[pixel] = color;

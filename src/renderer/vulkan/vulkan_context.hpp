@@ -2,9 +2,12 @@
 
 #include "arsenal/asset_cache.hpp"
 #include "arsenal/descriptor_heap_allocator.hpp"
+#include "arsenal/radiance_cascades.hpp"
 #include "arsenal/renderer.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <atomic>
 #include <cstddef>
 #include <deque>
@@ -53,8 +56,24 @@ struct FrameConstants {
     std::uint32_t reflectionFiltered{};
     // x: maximum history frames, y: firefly luminance clamp, z: history clamp sigma.
     std::array<float, 4> reflectionParameters{};
+    std::uint32_t giConstants{};
+    std::uint32_t diffuseAlbedo{};
+    std::uint32_t environmentSpecular{};
+    // This frame's traced-pixel offset within each GI ray-grid cell, 0.16 fixed point x | y << 16.
+    std::uint32_t giRaySelection{};
+    // x: LOD scale, y: c0 interval in probe spacings, z: firefly clamp, w: miss roughness.
+    std::array<float, 4> giParameters{};
+    std::array<float, 4> giJitter{};
+    // x: refraction base mip of the opaque copy, y: its last mip level.
+    std::array<float, 4> refractionParameters{};
+    // Packed width | height << 16 of the reflection, GI ray and sun shadow grids.
+    std::array<std::uint32_t, 4> scaledExtents{};
+    // Storage images of the unshadowed sun light and the scaled shadow mask.
+    std::array<std::uint32_t, 4> shadowTargets{};
 };
-static_assert(sizeof(FrameConstants) == 144);
+static_assert(sizeof(FrameConstants) == 240);
+static_assert(offsetof(FrameConstants, giConstants) == 144);
+static_assert(offsetof(FrameConstants, giParameters) == 160);
 static_assert(offsetof(FrameConstants, previousViewProjection) == 16);
 static_assert(offsetof(FrameConstants, previousCameraPositionPixelSpread) == 80);
 static_assert(offsetof(FrameConstants, frameIndex) == 96);
@@ -62,6 +81,47 @@ static_assert(offsetof(FrameConstants, reflectionParameters) == 128);
 
 inline constexpr std::uint32_t kFrameFlagRayTracedReflections = 1U;
 inline constexpr std::uint32_t kFrameFlagReflectionHistoryValid = 2U;
+inline constexpr std::uint32_t kFrameFlagGlobalIllumination = 4U;
+inline constexpr std::uint32_t kFrameFlagGiHistoryValid = 8U;
+inline constexpr std::uint32_t kFrameFlagScaledShadows = 16U;
+
+// Width and height of a grid covering the output at the given per-axis scale.
+[[nodiscard]] inline VkExtent2D scaledGridExtent(VkExtent2D output, float scale) {
+    const auto axis = [scale](std::uint32_t size) {
+        return std::clamp(static_cast<std::uint32_t>(std::ceil(static_cast<float>(size) * scale - 1.0e-3F)), 1U,
+                          size);
+    };
+    return {axis(output.width), axis(output.height)};
+}
+[[nodiscard]] inline std::uint32_t packExtent(VkExtent2D extent) {
+    return extent.width | (extent.height << 16U);
+}
+
+// Mirrors GiConstants in assets/shaders/gi_common.slang: storage-buffer descriptors and sizes
+// of the split-radiance-cascade structures, rebuilt whenever the swapchain is.
+using arsenal::kRadianceCascadeCount;
+inline constexpr std::uint32_t kGiCascadeCount = kRadianceCascadeCount;
+struct GiConstants {
+    std::array<std::uint32_t, kGiCascadeCount> hashKeys{};
+    std::array<std::uint32_t, kGiCascadeCount> hashSlots{};
+    std::array<std::uint32_t, kGiCascadeCount> probes{};
+    std::array<std::uint32_t, kGiCascadeCount> accumulators{};
+    std::array<std::uint32_t, kGiCascadeCount> merged{};
+    std::array<std::uint32_t, kGiCascadeCount> hashMask{};
+    std::array<std::uint32_t, kGiCascadeCount> probeCapacity{};
+    std::uint32_t irradiance{};
+    std::uint32_t counters{};
+    std::uint32_t pixelRecords{};
+    std::uint32_t reserved{};
+    // Last frame's cascade 0.
+    std::uint32_t previousHashKeys{};
+    std::uint32_t previousHashSlots{};
+    std::uint32_t previousIrradiance{};
+    std::uint32_t previousReserved{};
+};
+static_assert(sizeof(GiConstants) == 144);
+
+
 
 struct SceneBinding {
     std::uint32_t descriptorIndex{};
@@ -70,6 +130,8 @@ struct SceneBinding {
     std::uint32_t tlasInstanceCount{};
     std::uint32_t transparentSortDescriptorIndex{};
     std::uint32_t meshletCount{};
+    // LOD-0 meshlets with alpha-blended or transmissive materials, found at upload.
+    std::uint32_t transparentDrawCount{};
     VkBuffer transparentSortBuffer{VK_NULL_HANDLE};
     std::array<float, 3> center{};
     std::array<float, 3> halfExtent{0.5F, 0.5F, 0.5F};
@@ -129,7 +191,10 @@ class VulkanContext {
     renderFrame(SceneBinding scene = {}, float orbitRadians = 0.0F,
                 const FreeLookCameraInput& cameraInput = {}, bool wireframe = false,
                 bool showEnvironment = true, bool cameraCut = false, float deltaSeconds = 0.0F,
-                const std::optional<std::filesystem::path>& screenshotPath = std::nullopt);
+                const std::optional<std::filesystem::path>& screenshotPath = std::nullopt,
+                std::span<const OverlayQuad> overlay = {});
+    void setRenderScales(const RenderScaleConfig& scales);
+    [[nodiscard]] std::expected<void, RendererError> setOverlayAtlas(const OverlayAtlas& atlas);
     [[nodiscard]] RendererMetrics metrics() const;
     void requestResize(Extent2D extent);
     void shutdown();
@@ -159,6 +224,12 @@ class VulkanContext {
         void* frameConstantsMapped{};
         HeapAllocation frameConstantsDescriptor;
         std::uint32_t frameConstantsDescriptorIndex{};
+        // Host-written overlay quads for this frame slot (GpuOverlayQuad, kOverlayQuadCapacity).
+        VkBuffer overlayQuads{VK_NULL_HANDLE};
+        VmaAllocation overlayQuadsAllocation{VK_NULL_HANDLE};
+        void* overlayQuadsMapped{};
+        HeapAllocation overlayQuadsDescriptor;
+        std::uint32_t overlayQuadsDescriptorIndex{};
         std::uint64_t completionValue{};
         bool timestampsPending{};
         bool exposurePending{};
@@ -168,6 +239,7 @@ class VulkanContext {
         VmaAllocation allocation{VK_NULL_HANDLE};
         VkImageView view{VK_NULL_HANDLE};
         VkFormat format{VK_FORMAT_UNDEFINED};
+        std::uint32_t mipLevels{1};
         HeapAllocation sampledDescriptor;
         HeapAllocation storageDescriptor;
         std::uint32_t sampledDescriptorIndex{};
@@ -178,6 +250,7 @@ class VulkanContext {
         TargetImage barycentrics;
         TargetImage depth;
         TargetImage hdr;
+        // Mip-mapped copy of the opaque HDR image that transmissive surfaces sample.
         TargetImage opaqueHdr;
         TargetImage smaaEdgesResolved;
         TargetImage smaaWeights;
@@ -187,6 +260,14 @@ class VulkanContext {
         TargetImage reflectionRadiance;
         TargetImage reflectionHistory;
         TargetImage reflectionFiltered;
+        // Diffuse weight that split-radiance-cascade irradiance is multiplied by.
+        TargetImage diffuseAlbedo;
+        // Cubemap specular deferred by the PBR pass so the GI composite can occlude it.
+        TargetImage environmentSpecular;
+        // Scaled sun shadows: the PBR pass leaves the unshadowed sun term here, a reduced-resolution
+        // pass traces the visibility mask, and a resolve upsamples it and adds the shadowed term.
+        TargetImage sunDirect;
+        TargetImage shadowMask;
         bool initialized{};
     };
     struct DescriptorBootstrap {
@@ -256,10 +337,49 @@ class VulkanContext {
         VmaAllocation transparentSortAllocation{VK_NULL_HANDLE};
         HeapAllocation transparentSortDescriptor;
         std::uint32_t transparentSortDescriptorIndex{};
+        std::uint32_t transparentDrawCount{};
         std::vector<AccelerationStructure> blas;
         AccelerationStructure tlas;
         std::uint64_t tlasAddress{};
         std::uint32_t tlasInstanceCount{};
+    };
+    struct GiBuffer {
+        VkBuffer buffer{VK_NULL_HANDLE};
+        VmaAllocation allocation{VK_NULL_HANDLE};
+        void* mapped{};
+        HeapAllocation descriptor;
+        std::uint32_t descriptorIndex{};
+        VkDeviceSize size{};
+    };
+    // Split-radiance-cascade structures. Rebuilt every frame from scratch, so one set is shared
+    // by all frames in flight; queue order plus compute barriers serialize their use.
+    struct GiResources {
+        // Cascade 0's keys, slots and irradiance have a second copy so last frame's probes stay
+        // readable (index kGiCascadeCount); `parity` picks which copy this frame writes.
+        std::array<GiBuffer, kGiCascadeCount + 1> hashKeys;
+        std::array<GiBuffer, kGiCascadeCount + 1> hashSlots;
+        std::array<GiBuffer, kGiCascadeCount> probes;
+        std::array<GiBuffer, kGiCascadeCount> accumulators;
+        std::array<GiBuffer, kGiCascadeCount> merged;
+        std::array<GiBuffer, 2> irradiance;
+        GiBuffer counters;
+        GiBuffer pixelRecords;
+        // One per parity: they differ only in which cascade-0 copy is current.
+        std::array<GiBuffer, 2> constants;
+        std::uint32_t parity{};
+        bool historyValid{};
+        std::uint32_t historySceneIndex{};
+        std::uint32_t frameIndex{};
+        // Multiplies the configured probe spacing; raised while probe pools run full.
+        float spacingScale{1.0F};
+        // Per-frame-slot copies of the counters, read once that frame's fence has signalled.
+        std::array<GiBuffer, 2> readback;
+        std::array<bool, 2> readbackPending{};
+        std::array<std::uint32_t, kGiCascadeCount> peakProbes{};
+        std::uint64_t overflowFrames{};
+        RadianceCascadeLayout layout;
+        // Accumulators must start zeroed; merging clears them as it consumes them afterwards.
+        bool needsInitialClear{};
     };
     struct FreeLookCameraState {
         std::array<float, 3> position{};
@@ -296,6 +416,10 @@ class VulkanContext {
                                      const assets::CookedRayTracingHeader& rayTracingHeader,
                                      std::stop_token stop);
     [[nodiscard]] std::expected<void, RendererError> createSwapchain();
+    [[nodiscard]] std::expected<void, RendererError> createGiResources();
+    void destroyGiResources();
+    void destroyOverlayAtlas();
+    void recordSplitRadianceCascades(VkCommandBuffer commandBuffer, std::uint32_t frameSlot);
     [[nodiscard]] std::expected<GpuTexture, RendererError>
     uploadTexture(std::uint32_t width, std::uint32_t height, std::uint32_t mipLevels, VkFormat format,
                   VkComponentMapping components, std::span<const TextureUploadMip> mips,
@@ -346,6 +470,14 @@ class VulkanContext {
     mutable std::mutex sceneMutex_;
     mutable std::mutex retiredImageViewMutex_;
     VkQueryPool timestampQueryPool_{VK_NULL_HANDLE};
+    // Per-pass GI timestamps (kGiPassTimestampCapacity per frame slot), averaged and logged at
+    // shutdown so the split-radiance-cascade passes can be tuned individually.
+    static constexpr std::uint32_t kGiPassTimestampCapacity = 32;
+    VkQueryPool giPassQueryPool_{VK_NULL_HANDLE};
+    std::array<std::uint32_t, 2> giPassTimestampCount_{};
+    std::vector<std::string> giPassNames_;
+    std::vector<double> giPassMillisecondSums_;
+    std::uint64_t giPassSampleFrames_{};
     VkShaderEXT smokeShader_{VK_NULL_HANDLE};
     VkShaderEXT visibilityTaskShader_{VK_NULL_HANDLE};
     VkShaderEXT visibilityMeshShader_{VK_NULL_HANDLE};
@@ -366,7 +498,25 @@ class VulkanContext {
     VkShaderEXT reflectionTraceShader_{VK_NULL_HANDLE};
     VkShaderEXT reflectionTemporalShader_{VK_NULL_HANDLE};
     VkShaderEXT reflectionFilterShader_{VK_NULL_HANDLE};
+    VkShaderEXT reflectionSecondFilterShader_{VK_NULL_HANDLE};
     VkShaderEXT reflectionCompositeShader_{VK_NULL_HANDLE};
+    VkShaderEXT sunShadowShader_{VK_NULL_HANDLE};
+    VkShaderEXT sunShadowResolveShader_{VK_NULL_HANDLE};
+    VkShaderEXT overlayMeshShader_{VK_NULL_HANDLE};
+    // Font atlas the overlay's text quads sample; empty until setOverlayAtlas.
+    GpuTexture overlayAtlas_;
+    VkShaderEXT overlayFragmentShader_{VK_NULL_HANDLE};
+    VkShaderEXT giInsertPixelsShader_{VK_NULL_HANDLE};
+    VkShaderEXT giCountPixelsShader_{VK_NULL_HANDLE};
+    VkShaderEXT giTraceShader_{VK_NULL_HANDLE};
+    VkShaderEXT giCompositeShader_{VK_NULL_HANDLE};
+    // Specialized per cascade; entries that a pass never uses stay null.
+    std::array<VkShaderEXT, kGiCascadeCount> giAssignShaders_{};
+    std::array<VkShaderEXT, kGiCascadeCount> giInsertParentsShaders_{};
+    std::array<VkShaderEXT, kGiCascadeCount> giLinkShaders_{};
+    std::array<VkShaderEXT, kGiCascadeCount> giOffsetsShaders_{};
+    std::array<VkShaderEXT, kGiCascadeCount> giMergeShaders_{};
+    GiResources gi_;
     ExposureResources exposure_;
     EnvironmentResources environment_;
     RendererConfig config_;
@@ -408,6 +558,7 @@ class VulkanContext {
     std::vector<double> visibilitySamples_;
     std::vector<double> pbrShadowSamples_;
     std::vector<double> reflectionSamples_;
+    std::vector<double> globalIlluminationSamples_;
     std::vector<double> transparentSamples_;
     std::vector<double> exposureSamples_;
     std::vector<double> smaaSamples_;

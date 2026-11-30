@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -58,6 +59,62 @@ struct ReflectionConfig {
     float historyClampSigma{1.5F};
 };
 
+// Split Radiance Cascades (Freeman, Sannikov, Pitt-Francis 2026): one diffuse bounce from sparse
+// world-space radiance cascades filled by one ray per pixel. Replaces unoccluded IBL diffuse.
+struct GlobalIlluminationConfig {
+    bool splitRadianceCascades{true};
+    // Target on-screen spacing of cascade-0 probes. GPU memory scales with 1 / spacing^2.
+    float probeSpacingPixels{16.0F};
+    // Cascade-0 interval length in probe spacings (the paper uses about 1.6).
+    float baseIntervalSpacings{1.6F};
+    // Luminance above which a single GI ray's radiance is scaled down.
+    float fireflyLuminance{64.0F};
+    // Frames of world-space history each cascade-0 probe blends over.
+    std::uint32_t maximumHistoryFrames{24};
+    // Cubemap specular is scaled by GI / environment irradiance, up to this factor.
+    float maximumSpecularScale{2.0F};
+};
+
+// Per-axis fraction of the output resolution each ray-traced effect runs at, in
+// [kMinimumEffectScale, 1]. All of them can be changed between frames with
+// Renderer::setRenderScales; targets are allocated at full size and the scaled passes use
+// their top-left region, so a change never reallocates.
+inline constexpr float kMinimumEffectScale = 0.125F;
+
+struct RenderScaleConfig {
+    // Glossy reflection rays and their temporal and first spatial filter; the composite
+    // upsamples against full-resolution normals and depth.
+    float reflections{1.0F};
+    // GI rays per pixel are globalIllumination^2: one jittered pixel per cell of a grid this
+    // fraction of the output resolution traces each frame.
+    float globalIllumination{0.5F};
+    // Sun shadow rays. Below 1 they are traced in a separate pass and upsampled against
+    // full-resolution depth and normals; at 1 the PBR pass traces one per pixel inline.
+    float shadows{1.0F};
+    // The opaque-scene copy transmissive surfaces refract is read from a box-filtered mip at
+    // this resolution; rough glass blurs further down the chain.
+    float refraction{0.25F};
+
+    [[nodiscard]] bool operator==(const RenderScaleConfig&) const = default;
+};
+
+[[nodiscard]] bool isValidRenderScales(const RenderScaleConfig& scales);
+
+// A screen-space rectangle of the 2D overlay, in output pixels with the origin at the top
+// left. Text quads sample the overlay atlas; solid quads (u0 < 0) are flat colour.
+struct OverlayQuad {
+    std::array<float, 4> rect{};          // x0, y0, x1, y1
+    std::array<float, 4> uv{-1.0F, 0.0F, 0.0F, 0.0F}; // u0, v0, u1, v1
+    std::uint32_t color{0xffffffffU};     // sRGB RGBA8, R in the low byte, straight alpha
+};
+
+// Single-channel coverage image the overlay's text quads sample.
+struct OverlayAtlas {
+    std::uint32_t width{};
+    std::uint32_t height{};
+    std::vector<std::uint8_t> coverage;
+};
+
 struct AssetStreamingConfig {
     std::uint32_t workerThreads{};
     std::uint64_t stagingBytes{256ULL * 1024ULL * 1024ULL};
@@ -66,8 +123,17 @@ struct AssetStreamingConfig {
     std::uint32_t initialMipTailDimension{128};
 };
 
+// World-space free-look pose (Z up); yaw is measured from +X towards +Y.
+struct CameraPose {
+    std::array<float, 3> position{};
+    float yawRadians{};
+    float pitchRadians{};
+};
+
 struct RendererConfig {
     Extent2D outputExtent{};
+    // Starts in free-look at this pose instead of orbiting the scene.
+    std::optional<CameraPose> initialCamera;
     bool validation{true};
     HdrMode hdr{HdrMode::Auto};
     PresentPolicy presentPolicy{PresentPolicy::LowLatency};
@@ -79,6 +145,8 @@ struct RendererConfig {
     ExposureConfig exposure;
     DirectionalLightConfig sun;
     ReflectionConfig reflections;
+    GlobalIlluminationConfig globalIllumination;
+    RenderScaleConfig scales;
     AssetStreamingConfig streaming;
 };
 
@@ -202,6 +270,9 @@ struct FrameInput {
     bool cameraCut{};
     bool wireframe{};
     bool showEnvironment{true};
+    // Drawn over the presented image after any screenshot is taken; the quads must stay
+    // valid until render() returns.
+    std::span<const OverlayQuad> overlay;
     // Writes this frame's final display image as an sRGB PNG. The frame waits
     // for GPU completion, so this is a debugging/regression tool, not a hot path.
     std::optional<std::filesystem::path> screenshotPath;
@@ -213,6 +284,11 @@ struct RendererMetrics {
     std::vector<double> visibilityMilliseconds;
     std::vector<double> pbrShadowMilliseconds;
     std::vector<double> reflectionMilliseconds;
+    std::vector<double> globalIlluminationMilliseconds;
+    std::uint64_t globalIlluminationBytes{};
+    // Peak probes per cascade seen in any frame, and frames that dropped probes for lack of room.
+    std::array<std::uint32_t, 4> globalIlluminationPeakProbes{};
+    std::uint64_t globalIlluminationOverflowFrames{};
     std::vector<double> transparentMilliseconds;
     std::vector<double> exposureMilliseconds;
     std::vector<double> smaaMilliseconds;
@@ -259,6 +335,11 @@ class Renderer {
     [[nodiscard]] std::expected<void, RendererError> cancelSceneLoad(SceneLoadHandle load);
     [[nodiscard]] std::expected<void, RendererError> render(const FrameInput& input);
     void resize(Extent2D extent);
+    // Takes effect from the next frame. Reflection history restarts when its scale changes.
+    [[nodiscard]] std::expected<void, RendererError> setRenderScales(const RenderScaleConfig& scales);
+    [[nodiscard]] RenderScaleConfig renderScales() const;
+    // Replaces the image overlay text samples; overlay quads are skipped until one is set.
+    [[nodiscard]] std::expected<void, RendererError> setOverlayAtlas(const OverlayAtlas& atlas);
     void shutdown();
 
     [[nodiscard]] bool isInitialized() const;

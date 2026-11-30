@@ -65,6 +65,9 @@ FetchContent_Declare(meshoptimizer
 
 # Pinned now so later rendering milestones do not silently select moving
 # branches. These are materialized only by the modules that consume them.
+FetchContent_Declare(Slang
+    GIT_REPOSITORY https://github.com/shader-slang/slang
+    GIT_TAG 247ed12a05ac61ed1ca8e8406abb452a73f3fd4b)
 FetchContent_Declare(MikkTSpace
     GIT_REPOSITORY https://github.com/mmikk/MikkTSpace.git
     GIT_TAG 3e895b49d05ea07e4c2133156cfa94369e19e409)
@@ -99,7 +102,15 @@ set(KTX_FEATURE_GL_UPLOAD OFF CACHE BOOL "" FORCE)
 set(KTX_FEATURE_STATIC_LIBRARY ON CACHE BOOL "" FORCE)
 set(KTX_FEATURE_SHARED_LIBRARY OFF CACHE BOOL "" FORCE)
 
+# DejaVu Sans for the settings overlay, rasterized at start-up with stb_truetype. Bitstream
+# Vera / DejaVu license; see LICENSE in the archive.
+FetchContent_Declare(dejavu_fonts
+    URL https://github.com/dejavu-fonts/dejavu-fonts/releases/download/version_2_37/dejavu-fonts-ttf-2.37.tar.bz2
+    URL_HASH SHA256=fa9ca4d13871dd122f61258a80d01751d603b4d3ee14095d65453b4e846e17d7
+    SOURCE_SUBDIR arsenal-no-cmake)
+
 FetchContent_MakeAvailable(
+    dejavu_fonts
     VulkanHeaders
     volk
     VulkanMemoryAllocator
@@ -140,6 +151,16 @@ if(NOT TARGET mikktspace)
         "${mikktspace_SOURCE_DIR}/mikktspace.c")
     target_include_directories(mikktspace PUBLIC "${mikktspace_SOURCE_DIR}")
 endif()
+
+# The settings overlay's font atlas and immediate-mode widgets (CPU only).
+add_library(arsenal_stb_truetype STATIC "${CMAKE_CURRENT_LIST_DIR}/../src/app/stb_truetype.cpp")
+target_include_directories(arsenal_stb_truetype SYSTEM PUBLIC "${stb_SOURCE_DIR}")
+if(MSVC)
+    target_compile_options(arsenal_stb_truetype PRIVATE /W0)
+else()
+    target_compile_options(arsenal_stb_truetype PRIVATE -w)
+endif()
+set(ARSENAL_OVERLAY_FONT "${dejavu_fonts_SOURCE_DIR}/ttf/DejaVuSans.ttf")
 
 add_library(arsenal_image_decode STATIC
     "${CMAKE_CURRENT_LIST_DIR}/../src/assets/image_decode.cpp")

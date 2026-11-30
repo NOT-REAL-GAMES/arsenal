@@ -1,4 +1,6 @@
+#include "app/font_atlas.hpp"
 #include "app/fps_counter.hpp"
+#include "app/overlay_ui.hpp"
 #include "arsenal/renderer.hpp"
 #include "platform/cli.hpp"
 
@@ -58,6 +60,41 @@ void writeJsonString(std::ostream& stream, std::string_view value) {
     stream << '"';
 }
 
+// "50% · 1280×683": a scale and the grid it gives at the current output size.
+std::string scaleText(float scale, int width, int height) {
+    const auto axis = [scale](int size) {
+        return std::max(1, static_cast<int>(std::ceil(static_cast<float>(size) * scale - 1.0e-3F)));
+    };
+    return std::format("{:g}% \u00b7 {}\u00d7{}", std::round(scale * 1000.0F) / 10.0F, axis(width), axis(height));
+}
+
+// The settings panel. Returns the scales after this frame's interaction.
+arsenal::RenderScaleConfig buildSettingsPanel(arsenal::app::OverlayUi& ui, float uiScale,
+                                              arsenal::RenderScaleConfig scales, int width, int height,
+                                              const std::optional<arsenal::app::FpsCounter::Sample>& fps) {
+    constexpr float kStep = 0.025F;
+    ui.beginPanel("Render settings", {16.0F * uiScale, 16.0F * uiScale}, 400.0F * uiScale);
+    ui.text(fps ? std::format("{:.0f} FPS \u00b7 {:.2f} ms", fps->framesPerSecond, fps->averageFrameMilliseconds)
+                : std::string{"Measuring frame rate\u2026"},
+            arsenal::app::OverlayUi::kDimTextColor);
+    ui.heading("Effect resolution scale");
+    ui.slider("Reflections", scales.reflections, arsenal::kMinimumEffectScale, 1.0F, kStep,
+              scaleText(scales.reflections, width, height));
+    ui.slider("Global illumination", scales.globalIllumination, arsenal::kMinimumEffectScale, 1.0F, kStep,
+              std::format("{:g}% \u00b7 {:.3g} rays/px", std::round(scales.globalIllumination * 1000.0F) / 10.0F,
+                          scales.globalIllumination * scales.globalIllumination));
+    ui.slider("Sun shadows", scales.shadows, arsenal::kMinimumEffectScale, 1.0F, kStep,
+              scales.shadows >= 1.0F ? std::string{"100% \u00b7 inline"} : scaleText(scales.shadows, width, height));
+    ui.slider("Refraction", scales.refraction, arsenal::kMinimumEffectScale, 1.0F, kStep,
+              scaleText(scales.refraction, width, height));
+    if (ui.button("Reset to defaults")) {
+        scales = {};
+    }
+    ui.text("F3 closes \u00b7 drag or scroll a slider", arsenal::app::OverlayUi::kDimTextColor);
+    ui.endPanel();
+    return scales;
+}
+
 void writeJsonArray(std::ostream& stream, std::span<const std::string> values) {
     stream << '[';
     for (std::size_t index = 0; index < values.size(); ++index) {
@@ -101,6 +138,9 @@ int main(int argc, char** argv) {
     arsenal::Renderer renderer;
     arsenal::RendererConfig config;
     config.validation = options->validation;
+    config.globalIllumination.splitRadianceCascades = options->globalIllumination;
+    config.initialCamera = options->camera;
+    config.scales = options->scales;
     config.hdr = options->hdr;
     config.environment.path = options->environment;
     config.environment.intensity = options->environmentIntensity;
@@ -112,6 +152,26 @@ int main(int argc, char** argv) {
         SDL_Quit();
         return 2;
     }
+
+    // Settings overlay (F3). The font ships next to the executable; without it the menu is
+    // unavailable but rendering is unaffected.
+    const float uiScale = std::clamp(SDL_GetWindowDisplayScale(window), 1.0F, 4.0F);
+    std::optional<arsenal::app::FontAtlas> overlayFont;
+    std::optional<arsenal::app::OverlayUi> overlayUi;
+    if (const char* basePath = SDL_GetBasePath(); basePath != nullptr) {
+        auto font = arsenal::app::FontAtlas::fromFile(std::filesystem::path{basePath} / "fonts" / "DejaVuSans.ttf",
+                                                      17.0F * uiScale);
+        if (!font) {
+            spdlog::warn("Settings menu unavailable: {}", font.error());
+        } else if (auto uploaded = renderer.setOverlayAtlas(font->atlas()); !uploaded) {
+            spdlog::warn("Settings menu unavailable: {}", uploaded.error().message);
+        } else {
+            overlayFont = std::move(*font);
+            overlayUi.emplace(*overlayFont, uiScale);
+        }
+    }
+    bool menuOpen = options->settingsMenu && overlayUi.has_value();
+    arsenal::app::UiInput uiInput;
 
     const auto& capabilities = renderer.capabilities();
     spdlog::info("Selected {} (Vulkan API value {})", capabilities.deviceName, capabilities.apiVersion);
@@ -139,7 +199,7 @@ int main(int argc, char** argv) {
     bool assetLoadFailed = false;
     bool wireframe = false;
     bool showEnvironment = true;
-    bool freeLookActive = false;
+    bool freeLookActive = options->camera.has_value();
     bool mouseCaptured = false;
     const auto setMouseCaptured = [&](bool enabled) {
         if (mouseCaptured == enabled) {
@@ -223,6 +283,23 @@ int main(int argc, char** argv) {
                     freeLookActive = true;
                     spdlog::info("Freelook mouse {}", capture ? "captured" : "released");
                 }
+            } else if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat &&
+                       event.key.scancode == SDL_SCANCODE_F3 && overlayUi) {
+                menuOpen = !menuOpen;
+                if (menuOpen) {
+                    setMouseCaptured(false);
+                }
+            } else if (event.type == SDL_EVENT_MOUSE_MOTION && !mouseCaptured) {
+                const float density = SDL_GetWindowPixelDensity(window);
+                uiInput.mouse = {event.motion.x * density, event.motion.y * density};
+            } else if ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
+                       event.button.button == SDL_BUTTON_LEFT) {
+                const float density = SDL_GetWindowPixelDensity(window);
+                uiInput.mouse = {event.button.x * density, event.button.y * density};
+                uiInput.mouseDown = event.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
+                uiInput.mousePressed |= uiInput.mouseDown;
+            } else if (event.type == SDL_EVENT_MOUSE_WHEEL && !mouseCaptured) {
+                uiInput.wheelSteps += event.wheel.y;
             } else if (event.type == SDL_EVENT_MOUSE_MOTION && mouseCaptured) {
                 constexpr float kMouseSensitivityRadians = 0.0025F;
                 yawDeltaRadians -= event.motion.xrel * kMouseSensitivityRadians;
@@ -294,6 +371,24 @@ int main(int argc, char** argv) {
                 freeLookActive = true;
             }
         }
+        std::span<const arsenal::OverlayQuad> overlay;
+        if (menuOpen && overlayUi) {
+            int width = 0;
+            int height = 0;
+            SDL_GetWindowSizeInPixels(window, &width, &height);
+            overlayUi->beginFrame(mouseCaptured ? arsenal::app::UiInput{} : uiInput);
+            const arsenal::RenderScaleConfig current = renderer.renderScales();
+            const arsenal::RenderScaleConfig requested =
+                buildSettingsPanel(*overlayUi, uiScale, current, width, height, displayedFps);
+            if (requested != current) {
+                if (auto applied = renderer.setRenderScales(requested); !applied) {
+                    spdlog::warn("Unable to apply render scales: {}", applied.error().message);
+                }
+            }
+            overlay = overlayUi->quads();
+        }
+        uiInput.mousePressed = false;
+        uiInput.wheelSteps = 0.0F;
         // renderedFrames only advances once the scene is ready, so the capture
         // lands on the same frame the loop is about to exit after.
         const bool captureThisFrame = options->screenshot && sceneReady &&
@@ -311,6 +406,7 @@ int main(int argc, char** argv) {
                                            .cameraCut = cameraCut,
                                            .wireframe = wireframe,
                                            .showEnvironment = showEnvironment,
+                                           .overlay = overlay,
                                            .screenshotPath = captureThisFrame
                                                                  ? options->screenshot
                                                                  : std::nullopt});
@@ -388,6 +484,15 @@ int main(int argc, char** argv) {
                << "    \"visibilityP95\": " << percentile(metrics.visibilityMilliseconds, 0.95) << ",\n"
                << "    \"pbrAndRayShadowP95\": " << percentile(metrics.pbrShadowMilliseconds, 0.95) << ",\n"
                << "    \"rayTracedReflectionsP95\": " << percentile(metrics.reflectionMilliseconds, 0.95) << ",\n"
+               << "    \"splitRadianceCascadesP95\": "
+               << percentile(metrics.globalIlluminationMilliseconds, 0.95) << ",\n"
+               << "    \"splitRadianceCascadesMiB\": "
+               << static_cast<double>(metrics.globalIlluminationBytes) / (1024.0 * 1024.0) << ",\n"
+               << "    \"splitRadianceCascadesPeakProbes\": [" << metrics.globalIlluminationPeakProbes[0] << ", "
+               << metrics.globalIlluminationPeakProbes[1] << ", " << metrics.globalIlluminationPeakProbes[2] << ", "
+               << metrics.globalIlluminationPeakProbes[3] << "],\n"
+               << "    \"splitRadianceCascadesOverflowFrames\": " << metrics.globalIlluminationOverflowFrames
+               << ",\n"
                << "    \"transparentP95\": " << percentile(metrics.transparentMilliseconds, 0.95) << ",\n"
                << "    \"exposureP95\": " << percentile(metrics.exposureMilliseconds, 0.95) << ",\n"
                << "    \"smaaP95\": " << percentile(metrics.smaaMilliseconds, 0.95) << ",\n"

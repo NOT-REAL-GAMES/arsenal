@@ -33,30 +33,44 @@ struct FramePushData
 [[vk::push_constant]]
 FramePushData pushData;
 
+groupshared uint sharedBins[256];
+
+// Bins are counted in shared memory and flushed with one global atomic per non-empty bin.
+// Atomics straight to the global histogram serialize when most of the screen falls into a
+// few bins (one surface filling the view), which cost over a millisecond at 1440p.
 [shader("compute")]
 [numthreads(16, 16, 1)]
-void main(uint3 dispatchThreadId : SV_DispatchThreadID)
+void main(uint3 dispatchThreadId : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
 {
-    if (dispatchThreadId.x >= pushData.outputWidth || dispatchThreadId.y >= pushData.outputHeight)
-        return;
+    sharedBins[groupIndex] = 0u;
+    GroupMemoryBarrierWithGroupSync();
 
+    bool metered = dispatchThreadId.x < pushData.outputWidth && dispatchThreadId.y < pushData.outputHeight;
     // Meter scene surfaces, not the presentation background. This prevents an
     // object occupying a small part of the frame from being blown out by black
     // background pixels and keeps F2 from changing exposure with IBL unchanged.
-    if (pushData.renderScene != 0u)
+    if (metered && pushData.renderScene != 0u)
     {
         Texture2D<uint2> visibility = ResourceDescriptorHeap[pushData.visibilityDescriptorIndex];
-        if (visibility.Load(int3(dispatchThreadId.xy, 0)).x == 0xffffffffu)
-            return;
+        metered = visibility.Load(int3(dispatchThreadId.xy, 0)).x != 0xffffffffu;
     }
+    if (metered)
+    {
+        Texture2D<float4> hdr = ResourceDescriptorHeap[pushData.hdrSampledDescriptorIndex];
+        float3 color = max(hdr.Load(int3(dispatchThreadId.xy, 0)).rgb, 0.0);
+        float luminance = dot(color, float3(0.2126, 0.7152, 0.0722));
+        if (!isfinite(luminance))
+            luminance = 0.0;
+        float normalizedLog = saturate((log2(max(luminance, 1.0e-6)) + 12.0) / 28.0);
+        uint bin = min(uint(normalizedLog * 255.0), 255u);
+        InterlockedAdd(sharedBins[bin], 1u);
+    }
+    GroupMemoryBarrierWithGroupSync();
 
-    Texture2D<float4> hdr = ResourceDescriptorHeap[pushData.hdrSampledDescriptorIndex];
-    RWByteAddressBuffer state = ResourceDescriptorHeap[pushData.exposureDescriptorIndex];
-    float3 color = max(hdr.Load(int3(dispatchThreadId.xy, 0)).rgb, 0.0);
-    float luminance = dot(color, float3(0.2126, 0.7152, 0.0722));
-    if (!isfinite(luminance))
-        luminance = 0.0;
-    float normalizedLog = saturate((log2(max(luminance, 1.0e-6)) + 12.0) / 28.0);
-    uint bin = min(uint(normalizedLog * 255.0), 255u);
-    state.InterlockedAdd(bin * 4u, 1u);
+    uint count = sharedBins[groupIndex];
+    if (count != 0u)
+    {
+        RWByteAddressBuffer state = ResourceDescriptorHeap[pushData.exposureDescriptorIndex];
+        state.InterlockedAdd(groupIndex * 4u, count);
+    }
 }

@@ -1,5 +1,6 @@
 #include "platform/cli.hpp"
 
+#include <array>
 #include <charconv>
 #include <cmath>
 #include <numbers>
@@ -41,6 +42,44 @@ std::expected<CommandLineOptions, std::string> parseCommandLine(int argc, char**
             options.validation = true;
         } else if (argument == "--no-validation") {
             options.validation = false;
+        } else if (argument == "--camera") {
+            const auto value = requireValue(argument);
+            if (!value) {
+                return std::unexpected(value.error());
+            }
+            std::array<float, 5> parts{};
+            std::string_view rest = *value;
+            for (std::size_t component = 0; component < parts.size(); ++component) {
+                const std::size_t comma = rest.find(',');
+                const std::string_view part = rest.substr(0, comma);
+                const auto result = std::from_chars(part.data(), part.data() + part.size(), parts[component]);
+                const bool last = component + 1 == parts.size();
+                if (result.ec != std::errc{} || result.ptr != part.data() + part.size() ||
+                    !std::isfinite(parts[component]) || last != (comma == std::string_view::npos)) {
+                    return std::unexpected("--camera expects x,y,z,yawDegrees,pitchDegrees");
+                }
+                rest = last ? std::string_view{} : rest.substr(comma + 1);
+            }
+            constexpr float kDegrees = std::numbers::pi_v<float> / 180.0F;
+            options.camera = CameraPose{{parts[0], parts[1], parts[2]}, parts[3] * kDegrees, parts[4] * kDegrees};
+        } else if (argument == "--reflection-scale" || argument == "--gi-scale" || argument == "--shadow-scale" ||
+                   argument == "--refraction-scale") {
+            const auto value = requireFloat(argument);
+            if (!value) {
+                return std::unexpected(value.error());
+            }
+            if (*value < kMinimumEffectScale || *value > 1.0F) {
+                return std::unexpected(std::string{argument} + " must be between 0.125 and 1");
+            }
+            float& scale = argument == "--reflection-scale" ? options.scales.reflections
+                           : argument == "--gi-scale"       ? options.scales.globalIllumination
+                           : argument == "--shadow-scale"   ? options.scales.shadows
+                                                            : options.scales.refraction;
+            scale = *value;
+        } else if (argument == "--settings") {
+            options.settingsMenu = true;
+        } else if (argument == "--no-gi") {
+            options.globalIllumination = false;
         } else if (argument == "--headless") {
             options.headless = true;
         } else if (argument == "--scene") {
@@ -136,6 +175,14 @@ Usage: arsenal [options]
   --exposure-bias <EV>    Compensate automatic exposure
   --validation            Enable Vulkan validation
   --no-validation         Disable Vulkan validation
+  --no-gi                 Use image-based diffuse instead of split radiance cascades
+  --reflection-scale S    Reflection ray resolution, 0.125-1 of the output (default 1)
+  --gi-scale S            GI ray grid resolution; rays per pixel are S^2 (default 0.5)
+  --shadow-scale S        Sun shadow ray resolution (default 1)
+  --refraction-scale S    Resolution of the scene refraction samples (default 0.25)
+                          All four can also be changed in the settings menu (F3).
+  --settings              Start with the settings menu open
+  --camera x,y,z,yaw,pitch Start in free-look at a pose (degrees; printed on exit)
   --hdr auto|off|on       Select presentation color mode
   --benchmark <json>      Write benchmark/capability output
   --frames <count>        Exit after a fixed frame count

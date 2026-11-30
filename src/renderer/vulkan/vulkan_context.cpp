@@ -32,6 +32,8 @@
 
 #include <spdlog/spdlog.h>
 
+#include <format>
+
 namespace arsenal::vulkan {
 namespace {
 
@@ -52,7 +54,18 @@ constexpr std::array<const char*, 14> kRequiredDeviceExtensions{
     VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME};
 
 constexpr std::size_t kMaximumMetricSamples = 16'384;
-constexpr std::uint32_t kFrameTimestampCount = 8;
+constexpr std::uint32_t kFrameTimestampCount = 9;
+constexpr std::uint32_t kOpaqueCopyMipLevels = 7;
+constexpr std::uint32_t kOverlayQuadCapacity = 16384;
+
+// Mirrors OverlayQuad in assets/shaders/overlay.slang.
+struct GpuOverlayQuad {
+    std::array<float, 4> rect;
+    std::array<float, 4> uv;
+    std::uint32_t color;
+    std::array<std::uint32_t, 3> padding;
+};
+static_assert(sizeof(GpuOverlayQuad) == 48);
 
 void recordMetricSample(std::vector<double>& samples, double value) {
     if (samples.size() == kMaximumMetricSamples) {
@@ -725,6 +738,8 @@ void requireBufferFormat(std::vector<RequirementIssue>& issues, VkPhysicalDevice
     requireFeature(candidate.issues, features.features.shaderInt64 == VK_TRUE, "shaderInt64");
     requireFeature(candidate.issues, features12.timelineSemaphore == VK_TRUE, "timelineSemaphore");
     requireFeature(candidate.issues, features12.bufferDeviceAddress == VK_TRUE, "bufferDeviceAddress");
+    // Split radiance cascades insert probes into lockless 64-bit-keyed hashmaps.
+    requireFeature(candidate.issues, features12.shaderBufferInt64Atomics == VK_TRUE, "shaderBufferInt64Atomics");
     requireFeature(candidate.issues, features13.dynamicRendering == VK_TRUE, "dynamicRendering");
     requireFeature(candidate.issues, features13.synchronization2 == VK_TRUE, "synchronization2");
     requireFeature(candidate.issues, features13.shaderDemoteToHelperInvocation == VK_TRUE,
@@ -855,6 +870,15 @@ void requireBufferFormat(std::vector<RequirementIssue>& issues, VkPhysicalDevice
                       VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT,
                   "VK_FORMAT_R16G16B16A16_SFLOAT",
                   "HDR lighting requires color-attachment, storage-image, and sampled-image support");
+    requireFormat(candidate.issues, device, VK_FORMAT_R8_UNORM,
+                  VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                      VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT,
+                  "VK_FORMAT_R8_UNORM", "the overlay font atlas is a filtered single-channel texture");
+    requireFormat(candidate.issues, device, VK_FORMAT_R16G16B16A16_SFLOAT,
+                  VK_FORMAT_FEATURE_2_BLIT_SRC_BIT | VK_FORMAT_FEATURE_2_BLIT_DST_BIT |
+                      VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT,
+                  "VK_FORMAT_R16G16B16A16_SFLOAT",
+                  "the refraction copy of the opaque HDR image is downsampled with linear blits");
     constexpr VkFormatFeatureFlags2 kUntypedStorageFeatures = VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT |
                                                               VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |
                                                               VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
@@ -1162,6 +1186,7 @@ std::expected<RendererCapabilities, RendererError> VulkanContext::initialize(SDL
     VkPhysicalDeviceVulkan12Features features12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     features12.timelineSemaphore = VK_TRUE;
     features12.bufferDeviceAddress = VK_TRUE;
+    features12.shaderBufferInt64Atomics = VK_TRUE;
     VkPhysicalDeviceVulkan13Features features13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     features13.dynamicRendering = VK_TRUE;
     features13.synchronization2 = VK_TRUE;
@@ -1293,6 +1318,7 @@ std::expected<RendererCapabilities, RendererError> VulkanContext::initialize(SDL
         "shaderInt64",
         "timelineSemaphore",
         "bufferDeviceAddress",
+        "shaderBufferInt64Atomics",
         "dynamicRendering",
         "synchronization2",
         "shaderDemoteToHelperInvocation",
@@ -1409,8 +1435,9 @@ VulkanContext::createSmokeShader(const RendererCapabilities& capabilities) {
     const std::filesystem::path shaderDirectory = std::filesystem::path{basePath} / "shaders";
     const auto createShader = [&](std::string_view filename, std::string_view entryPoint,
                                   VkShaderStageFlagBits stage, VkShaderStageFlags nextStage,
-                                  VkShaderCreateFlagsEXT flags,
-                                  VkShaderEXT& shader) -> std::expected<void, RendererError> {
+                                  VkShaderCreateFlagsEXT flags, VkShaderEXT& shader,
+                                  const VkSpecializationInfo* specialization =
+                                      nullptr) -> std::expected<void, RendererError> {
         const std::filesystem::path shaderPath = shaderDirectory / filename;
         std::ifstream stream(shaderPath, std::ios::binary | std::ios::ate);
         if (!stream) {
@@ -1443,6 +1470,7 @@ VulkanContext::createSmokeShader(const RendererCapabilities& capabilities) {
         shaderInfo.codeSize = static_cast<std::size_t>(byteCount);
         shaderInfo.pCode = spirv.data();
         shaderInfo.pName = entryName.c_str();
+        shaderInfo.pSpecializationInfo = specialization;
         if (const VkResult result = vkCreateShadersEXT(device_, 1, &shaderInfo, nullptr, &shader);
             result != VK_SUCCESS) {
             return std::unexpected(RendererError{RendererErrorCode::RuntimeFailure,
@@ -1541,6 +1569,17 @@ VulkanContext::createSmokeShader(const RendererCapabilities& capabilities) {
         !result) {
         return result;
     }
+    if (auto result = createShader("overlay.mesh.spv", "main", VK_SHADER_STAGE_MESH_BIT_EXT,
+                                   VK_SHADER_STAGE_FRAGMENT_BIT,
+                                   kHeapShader | VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT, overlayMeshShader_);
+        !result) {
+        return result;
+    }
+    if (auto result = createShader("overlay.fragment.spv", "main", VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                                   kHeapShader, overlayFragmentShader_);
+        !result) {
+        return result;
+    }
     if (auto result = createShader("reflection_trace.compute.spv", "main", VK_SHADER_STAGE_COMPUTE_BIT, 0,
                                    kHeapShader, reflectionTraceShader_);
         !result) {
@@ -1551,13 +1590,71 @@ VulkanContext::createSmokeShader(const RendererCapabilities& capabilities) {
         !result) {
         return result;
     }
-    if (auto result = createShader("reflection_filter.compute.spv", "main", VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                                   kHeapShader, reflectionFilterShader_);
+    for (std::uint32_t iteration = 0; iteration < 2; ++iteration) {
+        // kIteration (constant_id 0): 0 is the first a-trous iteration, 1 the second one, run on
+        // the reflection grid when it is below full resolution.
+        const VkSpecializationMapEntry iterationEntry{0, 0, sizeof(std::uint32_t)};
+        const VkSpecializationInfo specialization{1, &iterationEntry, sizeof(iteration), &iteration};
+        if (auto result = createShader("reflection_filter.compute.spv", "main", VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                       kHeapShader,
+                                       iteration == 0 ? reflectionFilterShader_ : reflectionSecondFilterShader_,
+                                       &specialization);
+            !result) {
+            return result;
+        }
+    }
+    if (auto result = createShader("reflection_composite.compute.spv", "main", VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                   kHeapShader, reflectionCompositeShader_);
         !result) {
         return result;
     }
-    return createShader("reflection_composite.compute.spv", "main", VK_SHADER_STAGE_COMPUTE_BIT, 0, kHeapShader,
-                        reflectionCompositeShader_);
+    if (auto result = createShader("sun_shadow.compute.spv", "main", VK_SHADER_STAGE_COMPUTE_BIT, 0, kHeapShader,
+                                   sunShadowShader_);
+        !result) {
+        return result;
+    }
+    if (auto result = createShader("sun_shadow_resolve.compute.spv", "main", VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                   kHeapShader, sunShadowResolveShader_);
+        !result) {
+        return result;
+    }
+
+    // Split radiance cascades. Per-cascade passes are one SPIR-V module specialized on the
+    // cascade index (constant_id 0) so loops and buffer selection fold at compile time.
+    for (const auto& [filename, shader] :
+         {std::pair{"gi_insert_pixels.compute.spv", &giInsertPixelsShader_},
+          std::pair{"gi_count_pixels.compute.spv", &giCountPixelsShader_},
+          std::pair{"gi_trace.compute.spv", &giTraceShader_},
+          std::pair{"gi_composite.compute.spv", &giCompositeShader_}}) {
+        if (auto result = createShader(filename, "main", VK_SHADER_STAGE_COMPUTE_BIT, 0, kHeapShader, *shader);
+            !result) {
+            return result;
+        }
+    }
+    const VkSpecializationMapEntry cascadeEntry{0, 0, sizeof(std::uint32_t)};
+    for (std::uint32_t cascade = 0; cascade < kGiCascadeCount; ++cascade) {
+        const VkSpecializationInfo specialization{1, &cascadeEntry, sizeof(cascade), &cascade};
+        struct CascadePass {
+            const char* filename;
+            std::array<VkShaderEXT, kGiCascadeCount>* shaders;
+            bool includesCascadeZero;
+        };
+        for (const CascadePass& pass : {CascadePass{"gi_assign.compute.spv", &giAssignShaders_, true},
+                                        CascadePass{"gi_insert_parents.compute.spv", &giInsertParentsShaders_, false},
+                                        CascadePass{"gi_link.compute.spv", &giLinkShaders_, false},
+                                        CascadePass{"gi_offsets.compute.spv", &giOffsetsShaders_, true},
+                                        CascadePass{"gi_merge.compute.spv", &giMergeShaders_, true}}) {
+            if (cascade == 0 && !pass.includesCascadeZero) {
+                continue;
+            }
+            if (auto result = createShader(pass.filename, "main", VK_SHADER_STAGE_COMPUTE_BIT, 0, kHeapShader,
+                                           (*pass.shaders)[cascade], &specialization);
+                !result) {
+                return result;
+            }
+        }
+    }
+    return {};
 }
 
 std::expected<void, RendererError> VulkanContext::createExposureResources() {
@@ -2041,12 +2138,12 @@ std::expected<void, RendererError> VulkanContext::createSwapchain() {
     }
 
     const auto createTarget = [&](TargetImage& target, VkFormat format, VkImageUsageFlags usage,
-                                  VkImageAspectFlags aspect) -> VkResult {
+                                  VkImageAspectFlags aspect, std::uint32_t mipLevels = 1) -> VkResult {
         VkImageCreateInfo imageInfo{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         imageInfo.imageType = VK_IMAGE_TYPE_2D;
         imageInfo.format = format;
         imageInfo.extent = {extent.width, extent.height, 1};
-        imageInfo.mipLevels = 1;
+        imageInfo.mipLevels = mipLevels;
         imageInfo.arrayLayers = 1;
         imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
         imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
@@ -2071,9 +2168,14 @@ std::expected<void, RendererError> VulkanContext::createSwapchain() {
             target = {};
         } else {
             target.format = format;
+            target.mipLevels = mipLevels;
         }
         return result;
     };
+    // Refraction samples the opaque copy at up to an eighth of the resolution and rough
+    // transmission blurs a few levels further.
+    const std::uint32_t opaqueMipLevels =
+        std::min(kOpaqueCopyMipLevels, static_cast<std::uint32_t>(std::bit_width(std::max(extent.width, extent.height))));
     constexpr VkImageUsageFlags kVisibilityUsage =
         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
     constexpr VkImageUsageFlags kDepthUsage =
@@ -2091,8 +2193,9 @@ std::expected<void, RendererError> VulkanContext::createSwapchain() {
                              VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                          VK_IMAGE_ASPECT_COLOR_BIT) != VK_SUCCESS ||
             createTarget(targets.opaqueHdr, VK_FORMAT_R16G16B16A16_SFLOAT,
-                         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                         VK_IMAGE_ASPECT_COLOR_BIT) != VK_SUCCESS ||
+                         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                         VK_IMAGE_ASPECT_COLOR_BIT, opaqueMipLevels) != VK_SUCCESS ||
             createTarget(targets.smaaEdgesResolved, VK_FORMAT_R16G16B16A16_SFLOAT,
                          VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                          VK_IMAGE_ASPECT_COLOR_BIT) != VK_SUCCESS ||
@@ -2108,6 +2211,14 @@ std::expected<void, RendererError> VulkanContext::createSwapchain() {
             createTarget(targets.reflectionHistory, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT,
                          VK_IMAGE_ASPECT_COLOR_BIT) != VK_SUCCESS ||
             createTarget(targets.reflectionFiltered, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT,
+                         VK_IMAGE_ASPECT_COLOR_BIT) != VK_SUCCESS ||
+            createTarget(targets.diffuseAlbedo, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT,
+                         VK_IMAGE_ASPECT_COLOR_BIT) != VK_SUCCESS ||
+            createTarget(targets.environmentSpecular, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT,
+                         VK_IMAGE_ASPECT_COLOR_BIT) != VK_SUCCESS ||
+            createTarget(targets.sunDirect, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT,
+                         VK_IMAGE_ASPECT_COLOR_BIT) != VK_SUCCESS ||
+            createTarget(targets.shadowMask, VK_FORMAT_R32_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT,
                          VK_IMAGE_ASPECT_COLOR_BIT) != VK_SUCCESS) {
             return std::unexpected(RendererError{RendererErrorCode::RuntimeFailure,
                                                  "failed to create visibility, HDR, SMAA, or reflection targets"});
@@ -2117,7 +2228,11 @@ std::expected<void, RendererError> VulkanContext::createSwapchain() {
               std::pair{&targets.specularAlbedo, "Specular albedo"},
               std::pair{&targets.reflectionRadiance, "Reflection radiance"},
               std::pair{&targets.reflectionHistory, "Reflection history"},
-              std::pair{&targets.reflectionFiltered, "Reflection filtered"}}) {
+              std::pair{&targets.reflectionFiltered, "Reflection filtered"},
+              std::pair{&targets.diffuseAlbedo, "GI diffuse albedo"},
+              std::pair{&targets.environmentSpecular, "GI deferred environment specular"},
+              std::pair{&targets.sunDirect, "Unshadowed sun light"},
+              std::pair{&targets.shadowMask, "Scaled sun shadow mask"}}) {
             nameObject(device_, VK_OBJECT_TYPE_IMAGE, target->image,
                        std::string{name} + " frame " + std::to_string(frameIndex));
             nameObject(device_, VK_OBJECT_TYPE_IMAGE_VIEW, target->view,
@@ -2159,7 +2274,7 @@ std::expected<void, RendererError> VulkanContext::createSwapchain() {
             descriptorView.image = target.image;
             descriptorView.viewType = VK_IMAGE_VIEW_TYPE_2D;
             descriptorView.format = target.format;
-            descriptorView.subresourceRange = {aspect, 0, 1, 0, 1};
+            descriptorView.subresourceRange = {aspect, 0, storage ? 1U : target.mipLevels, 0, 1};
             auto descriptor = uploadImageDescriptor(descriptorView, type, layout,
                                                     std::string{storage ? "Storage" : "Sampled"} +
                                                         " frame target descriptor");
@@ -2211,7 +2326,8 @@ std::expected<void, RendererError> VulkanContext::createSwapchain() {
             return result;
         }
         for (TargetImage* target : {&targets.reflectionGuide, &targets.specularAlbedo, &targets.reflectionRadiance,
-                                    &targets.reflectionHistory, &targets.reflectionFiltered}) {
+                                    &targets.reflectionHistory, &targets.reflectionFiltered, &targets.diffuseAlbedo,
+                                    &targets.environmentSpecular, &targets.sunDirect, &targets.shadowMask}) {
             if (auto result =
                     createDescriptor(*target, VK_IMAGE_ASPECT_COLOR_BIT, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                                      VK_IMAGE_LAYOUT_GENERAL, true);
@@ -2296,6 +2412,24 @@ std::expected<void, RendererError> VulkanContext::createSwapchain() {
             }
             frame.frameConstantsDescriptor = constantsDescriptor->first;
             frame.frameConstantsDescriptorIndex = constantsDescriptor->second;
+            VkBufferCreateInfo overlayInfo = constantsInfo;
+            overlayInfo.size = sizeof(GpuOverlayQuad) * kOverlayQuadCapacity;
+            VmaAllocationInfo overlayAllocation{};
+            if (vmaCreateBuffer(allocator_, &overlayInfo, &constantsAllocationInfo, &frame.overlayQuads,
+                                &frame.overlayQuadsAllocation, &overlayAllocation) != VK_SUCCESS ||
+                overlayAllocation.pMappedData == nullptr) {
+                return std::unexpected(
+                    RendererError{RendererErrorCode::RuntimeFailure, "failed to create overlay quad buffer"});
+            }
+            frame.overlayQuadsMapped = overlayAllocation.pMappedData;
+            nameObject(device_, VK_OBJECT_TYPE_BUFFER, frame.overlayQuads, "Overlay quads " + std::to_string(frameIndex));
+            auto overlayDescriptor =
+                uploadBufferDescriptor(frame.overlayQuads, overlayInfo.size, "Upload overlay quad descriptor");
+            if (!overlayDescriptor) {
+                return std::unexpected(std::move(overlayDescriptor.error()));
+            }
+            frame.overlayQuadsDescriptor = overlayDescriptor->first;
+            frame.overlayQuadsDescriptorIndex = overlayDescriptor->second;
             nameObject(device_, VK_OBJECT_TYPE_COMMAND_POOL, frame.commandPool,
                        "Frame command pool " + std::to_string(frameIndex));
             nameObject(device_, VK_OBJECT_TYPE_COMMAND_BUFFER, frame.commandBuffer,
@@ -2306,8 +2440,192 @@ std::expected<void, RendererError> VulkanContext::createSwapchain() {
                        "Exposure readback " + std::to_string(frameIndex));
         }
     }
+    if (config_.globalIllumination.splitRadianceCascades) {
+        if (auto result = createGiResources(); !result) {
+            return result;
+        }
+    }
     swapchainDirty_ = false;
     return {};
+}
+
+std::expected<void, RendererError> VulkanContext::createGiResources() {
+    gi_.layout = radianceCascadeLayout(swapchainExtent_.width, swapchainExtent_.height,
+                                       config_.globalIllumination.probeSpacingPixels);
+    const RadianceCascadeLayout& layout = gi_.layout;
+    enum class Access { Device, HostWrite, HostRead };
+    const auto createBuffer = [&](GiBuffer& target, VkDeviceSize size, std::string name,
+                                  Access access = Access::Device) -> std::expected<void, RendererError> {
+        VkBufferCreateInfo bufferInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bufferInfo.size = size;
+        bufferInfo.usage = access == Access::HostRead
+                               ? VK_BUFFER_USAGE_TRANSFER_DST_BIT
+                               : VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                                     VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VmaAllocationCreateInfo allocationInfo{};
+        allocationInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+        if (access == Access::HostWrite) {
+            allocationInfo.usage = VMA_MEMORY_USAGE_AUTO;
+            allocationInfo.flags =
+                VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        } else if (access == Access::HostRead) {
+            allocationInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+            allocationInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        }
+        VmaAllocationInfo allocation{};
+        if (const VkResult result =
+                vmaCreateBuffer(allocator_, &bufferInfo, &allocationInfo, &target.buffer, &target.allocation,
+                                &allocation);
+            result != VK_SUCCESS) {
+            return std::unexpected(RendererError{RendererErrorCode::RuntimeFailure,
+                                                 resultMessage("split radiance cascade buffer " + name, result)});
+        }
+        target.mapped = allocation.pMappedData;
+        target.size = size;
+        nameObject(device_, VK_OBJECT_TYPE_BUFFER, target.buffer, name);
+        if (access == Access::HostRead) {
+            return {};
+        }
+        auto descriptor = uploadBufferDescriptor(target.buffer, size, "Upload " + name + " descriptor");
+        if (!descriptor) {
+            return std::unexpected(std::move(descriptor.error()));
+        }
+        target.descriptor = descriptor->first;
+        target.descriptorIndex = descriptor->second;
+        return {};
+    };
+
+    // Index kGiCascadeCount holds the second copy of cascade 0's hashmap.
+    for (std::uint32_t index = 0; index <= kGiCascadeCount; ++index) {
+        const std::uint32_t cascade = index == kGiCascadeCount ? 0 : index;
+        const std::string suffix = " c" + std::to_string(cascade) + (index == kGiCascadeCount ? " (copy B)" : "");
+        const VkDeviceSize entries = layout.hashEntries[cascade];
+        if (auto result = createBuffer(gi_.hashKeys[index], entries * 8, "GI hash keys" + suffix); !result) {
+            return result;
+        }
+        if (auto result = createBuffer(gi_.hashSlots[index], entries * 4, "GI hash slots" + suffix); !result) {
+            return result;
+        }
+        if (index == kGiCascadeCount) {
+            continue;
+        }
+        const VkDeviceSize probes = layout.probeCapacity[cascade];
+        const VkDeviceSize mergedEntries =
+            cascade == 0 ? 1 : probes * radianceCascadeDirectionCount(cascade - 1);
+        if (auto result = createBuffer(gi_.probes[cascade], probes * 32, "GI probes" + suffix); !result) {
+            return result;
+        }
+        if (auto result = createBuffer(gi_.accumulators[cascade], probes * layout.directions[cascade] * 16,
+                                       "GI ray accumulators" + suffix);
+            !result) {
+            return result;
+        }
+        if (auto result = createBuffer(gi_.merged[cascade], mergedEntries * 8, "GI merged radiance" + suffix);
+            !result) {
+            return result;
+        }
+    }
+    for (std::size_t copy = 0; copy < gi_.irradiance.size(); ++copy) {
+        if (auto result = createBuffer(gi_.irradiance[copy], layout.irradianceBytes / gi_.irradiance.size(),
+                                       "GI c0 irradiance SH copy " + std::to_string(copy));
+            !result) {
+            return result;
+        }
+    }
+    if (auto result = createBuffer(gi_.counters, 64, "GI counters"); !result) {
+        return result;
+    }
+    if (auto result = createBuffer(gi_.pixelRecords, layout.pixelRecordBytes, "GI pixel ray records");
+        !result) {
+        return result;
+    }
+    for (std::size_t slot = 0; slot < gi_.readback.size(); ++slot) {
+        if (auto result = createBuffer(gi_.readback[slot], 64, "GI counter readback " + std::to_string(slot),
+                                       Access::HostRead);
+            !result) {
+            return result;
+        }
+    }
+    for (std::uint32_t parity = 0; parity < 2; ++parity) {
+        if (auto result = createBuffer(gi_.constants[parity], sizeof(GiConstants),
+                                       "GI constants parity " + std::to_string(parity), Access::HostWrite);
+            !result) {
+            return result;
+        }
+        // Parity 0 writes cascade 0 into copy A and reads last frame from copy B; parity 1 swaps.
+        const std::uint32_t current = parity == 0 ? 0 : kGiCascadeCount;
+        const std::uint32_t previous = parity == 0 ? kGiCascadeCount : 0;
+        GiConstants constants{};
+        for (std::uint32_t cascade = 0; cascade < kGiCascadeCount; ++cascade) {
+            const std::uint32_t index = cascade == 0 ? current : cascade;
+            constants.hashKeys[cascade] = gi_.hashKeys[index].descriptorIndex;
+            constants.hashSlots[cascade] = gi_.hashSlots[index].descriptorIndex;
+            constants.probes[cascade] = gi_.probes[cascade].descriptorIndex;
+            constants.accumulators[cascade] = gi_.accumulators[cascade].descriptorIndex;
+            constants.merged[cascade] = gi_.merged[cascade].descriptorIndex;
+            constants.hashMask[cascade] = layout.hashEntries[cascade] - 1;
+            constants.probeCapacity[cascade] = layout.probeCapacity[cascade];
+        }
+        constants.irradiance = gi_.irradiance[parity].descriptorIndex;
+        constants.counters = gi_.counters.descriptorIndex;
+        constants.pixelRecords = gi_.pixelRecords.descriptorIndex;
+        constants.previousHashKeys = gi_.hashKeys[previous].descriptorIndex;
+        constants.previousHashSlots = gi_.hashSlots[previous].descriptorIndex;
+        constants.previousIrradiance = gi_.irradiance[1 - parity].descriptorIndex;
+        std::memcpy(gi_.constants[parity].mapped, &constants, sizeof(constants));
+        if (const VkResult result =
+                vmaFlushAllocation(allocator_, gi_.constants[parity].allocation, 0, VK_WHOLE_SIZE);
+            result != VK_SUCCESS) {
+            return std::unexpected(
+                RendererError{RendererErrorCode::RuntimeFailure, resultMessage("GI constants flush", result)});
+        }
+    }
+    gi_.parity = 0;
+    gi_.historyValid = false;
+    gi_.needsInitialClear = true;
+    spdlog::info("Split radiance cascades: {}x{} output, probe capacity {}/{}/{}/{}, {:.1f} MiB",
+                 swapchainExtent_.width, swapchainExtent_.height, layout.probeCapacity[0], layout.probeCapacity[1],
+                 layout.probeCapacity[2], layout.probeCapacity[3],
+                 static_cast<double>(layout.totalBytes()) / (1024.0 * 1024.0));
+    return {};
+}
+
+void VulkanContext::destroyGiResources() {
+    const auto destroy = [&](GiBuffer& target) {
+        if (target.descriptor.size != 0 && resourceArena_) {
+            [[maybe_unused]] const bool retired = resourceArena_->retire(target.descriptor, 0);
+        }
+        if (target.buffer != VK_NULL_HANDLE && allocator_ != VK_NULL_HANDLE) {
+            vmaDestroyBuffer(allocator_, target.buffer, target.allocation);
+        }
+        target = {};
+    };
+    for (GiBuffer& buffer : gi_.hashKeys) {
+        destroy(buffer);
+    }
+    for (GiBuffer& buffer : gi_.hashSlots) {
+        destroy(buffer);
+    }
+    for (std::uint32_t cascade = 0; cascade < kGiCascadeCount; ++cascade) {
+        destroy(gi_.probes[cascade]);
+        destroy(gi_.accumulators[cascade]);
+        destroy(gi_.merged[cascade]);
+    }
+    for (GiBuffer& buffer : gi_.irradiance) {
+        destroy(buffer);
+    }
+    for (GiBuffer& buffer : gi_.constants) {
+        destroy(buffer);
+    }
+    destroy(gi_.counters);
+    destroy(gi_.pixelRecords);
+    for (GiBuffer& readback : gi_.readback) {
+        destroy(readback);
+    }
+    gi_.readbackPending = {};
+    gi_.needsInitialClear = false;
+    gi_.historyValid = false;
 }
 
 void VulkanContext::destroySwapchain() {
@@ -2342,9 +2660,14 @@ void VulkanContext::destroySwapchain() {
         destroyTarget(targets.reflectionRadiance);
         destroyTarget(targets.reflectionHistory);
         destroyTarget(targets.reflectionFiltered);
+        destroyTarget(targets.diffuseAlbedo);
+        destroyTarget(targets.environmentSpecular);
+        destroyTarget(targets.sunDirect);
+        destroyTarget(targets.shadowMask);
         targets.initialized = false;
     }
     reflectionHistoryValid_ = false;
+    destroyGiResources();
     for (VkSemaphore semaphore : presentReady_) {
         if (semaphore != VK_NULL_HANDLE) {
             vkDestroySemaphore(device_, semaphore, nullptr);
@@ -2368,12 +2691,183 @@ void VulkanContext::destroySwapchain() {
     }
 }
 
+void VulkanContext::recordSplitRadianceCascades(VkCommandBuffer commandBuffer, std::uint32_t frameSlot) {
+    const RadianceCascadeLayout& layout = gi_.layout;
+    constexpr VkShaderStageFlagBits kComputeStage = VK_SHADER_STAGE_COMPUTE_BIT;
+    beginLabel(commandBuffer, "Split radiance cascades", {0.95F, 0.75F, 0.35F, 1.0F});
+
+    // The structures are shared by all frames in flight and rebuilt from scratch: wait for the
+    // previous frame's GI passes before clearing the hashmaps and counters.
+    VkMemoryBarrier2 toClear{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    toClear.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    toClear.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    toClear.dstStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
+    toClear.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    VkDependencyInfo clearDependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    clearDependency.memoryBarrierCount = 1;
+    clearDependency.pMemoryBarriers = &toClear;
+    vkCmdPipelineBarrier2(commandBuffer, &clearDependency);
+    beginLabel(commandBuffer, "Clear GI hashmaps", {0.95F, 0.75F, 0.35F, 1.0F});
+    for (std::uint32_t cascade = 0; cascade < kGiCascadeCount; ++cascade) {
+        // Only this frame's copy of cascade 0; the other holds last frame's probes for history.
+        const std::uint32_t keys = cascade == 0 && gi_.parity == 1 ? kGiCascadeCount : cascade;
+        vkCmdFillBuffer(commandBuffer, gi_.hashKeys[keys].buffer, 0, VK_WHOLE_SIZE, 0xffffffffU);
+        if (gi_.needsInitialClear) {
+            // Later frames rely on the merge pass zeroing every accumulator it consumed.
+            vkCmdFillBuffer(commandBuffer, gi_.accumulators[cascade].buffer, 0, VK_WHOLE_SIZE, 0);
+        }
+    }
+    vkCmdFillBuffer(commandBuffer, gi_.counters.buffer, 0, VK_WHOLE_SIZE, 0);
+    gi_.needsInitialClear = false;
+    endLabel(commandBuffer);
+
+    VkMemoryBarrier2 fromClear{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    fromClear.srcStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
+    fromClear.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    fromClear.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    fromClear.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    // Every GI pass also depends on the previous one's buffer writes (and the first ones on the
+    // PBR pass's guide and albedo images, which the reflection step barrier already covers).
+    std::array<VkMemoryBarrier2, 2> stepBarriers{};
+    stepBarriers[0] = fromClear;
+    stepBarriers[1] = VkMemoryBarrier2{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    stepBarriers[1].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    stepBarriers[1].srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    stepBarriers[1].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    stepBarriers[1].dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    bool first = true;
+    const std::uint32_t firstPassQuery = frameSlot * kGiPassTimestampCapacity;
+    vkCmdResetQueryPool(commandBuffer, giPassQueryPool_, firstPassQuery, kGiPassTimestampCapacity);
+    vkCmdWriteTimestamp2(commandBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, giPassQueryPool_, firstPassQuery);
+    std::uint32_t passIndex = 0;
+    std::vector<std::string> passNames;
+    const auto dispatch = [&](VkShaderEXT shader, const std::string& name, std::uint32_t groupsX,
+                              std::uint32_t groupsY) {
+        VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dependency.memoryBarrierCount = first ? 2U : 1U;
+        dependency.pMemoryBarriers = first ? stepBarriers.data() : &stepBarriers[1];
+        vkCmdPipelineBarrier2(commandBuffer, &dependency);
+        first = false;
+        beginLabel(commandBuffer, name, {0.95F, 0.75F, 0.35F, 1.0F});
+        vkCmdBindShadersEXT(commandBuffer, 1, &kComputeStage, &shader);
+        vkCmdDispatch(commandBuffer, std::max(groupsX, 1U), std::max(groupsY, 1U), 1);
+        endLabel(commandBuffer);
+        if (passIndex + 2 < kGiPassTimestampCapacity) {
+            vkCmdWriteTimestamp2(commandBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, giPassQueryPool_,
+                                 firstPassQuery + ++passIndex);
+            passNames.push_back(name);
+        }
+    };
+    const auto linearGroups = [](std::uint32_t items) { return (items + 63U) / 64U; };
+    const std::uint32_t pixelGroupsX = (swapchainExtent_.width + 7U) / 8U;
+    const std::uint32_t pixelGroupsY = (swapchainExtent_.height + 7U) / 8U;
+    // The ray passes run one thread per cell of the scaled GI ray grid.
+    const VkExtent2D rayGrid = scaledGridExtent(swapchainExtent_, config_.scales.globalIllumination);
+    const std::uint32_t rayGroupsX = (rayGrid.width + 7U) / 8U;
+    const std::uint32_t rayGroupsY = (rayGrid.height + 7U) / 8U;
+
+    dispatch(giInsertPixelsShader_, "Insert c0 probes", pixelGroupsX, pixelGroupsY);
+    dispatch(giAssignShaders_[0], "Assign c0 probe slots", linearGroups(layout.hashEntries[0]), 1);
+    dispatch(giCountPixelsShader_, "Count c0 rays", rayGroupsX, rayGroupsY);
+    for (std::uint32_t cascade = 1; cascade < kGiCascadeCount; ++cascade) {
+        const std::string suffix = " c" + std::to_string(cascade);
+        dispatch(giInsertParentsShaders_[cascade], "Insert probes" + suffix,
+                 linearGroups(layout.probeCapacity[cascade - 1]), 1);
+        dispatch(giAssignShaders_[cascade], "Assign probe slots" + suffix,
+                 linearGroups(layout.hashEntries[cascade]), 1);
+        dispatch(giLinkShaders_[cascade], "Link parents and count rays" + suffix,
+                 linearGroups(layout.probeCapacity[cascade - 1]), 1);
+    }
+    for (std::uint32_t cascade = kGiCascadeCount; cascade-- > 0;) {
+        dispatch(giOffsetsShaders_[cascade], "Ray sequence offsets c" + std::to_string(cascade),
+                 linearGroups(layout.probeCapacity[cascade]), 1);
+    }
+    dispatch(giTraceShader_, "Trace and split GI rays", rayGroupsX, rayGroupsY);
+    for (std::uint32_t cascade = kGiCascadeCount; cascade-- > 0;) {
+        // One workgroup per probe, laid out in rows of 1024 groups (see gi_merge.slang).
+        const std::uint32_t probes = layout.probeCapacity[cascade];
+        dispatch(giMergeShaders_[cascade], "Merge cascade c" + std::to_string(cascade), std::min(probes, 1024U),
+                 (probes + 1023U) / 1024U);
+    }
+    dispatch(giCompositeShader_, "Gather GI irradiance and composite", pixelGroupsX, pixelGroupsY);
+
+    // Probe and overflow counts for diagnostics; the counters are final once offsets ran.
+    VkMemoryBarrier2 toCopy{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    toCopy.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    toCopy.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    toCopy.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    toCopy.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+    VkDependencyInfo copyDependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    copyDependency.memoryBarrierCount = 1;
+    copyDependency.pMemoryBarriers = &toCopy;
+    vkCmdPipelineBarrier2(commandBuffer, &copyDependency);
+    const VkBufferCopy counterCopy{0, 0, 64};
+    vkCmdCopyBuffer(commandBuffer, gi_.counters.buffer, gi_.readback[frameSlot].buffer, 1, &counterCopy);
+    if (giPassNames_ != passNames) {
+        giPassNames_ = std::move(passNames);
+        giPassMillisecondSums_.assign(giPassNames_.size(), 0.0);
+        giPassSampleFrames_ = 0;
+    }
+    // The first timestamp also brackets the hashmap clear, so pass 0 includes it.
+    giPassTimestampCount_[frameSlot] = passIndex + 1;
+    gi_.readbackPending[frameSlot] = true;
+    endLabel(commandBuffer);
+}
+
+std::expected<void, RendererError> VulkanContext::setOverlayAtlas(const OverlayAtlas& atlas) {
+    // Uploads share the staging ring and upload command pool with scene streaming.
+    std::unique_lock streamingUploadLock(streamingUploadMutex_);
+    if (device_ == VK_NULL_HANDLE) {
+        return std::unexpected(RendererError{RendererErrorCode::RuntimeFailure, "renderer is not initialized"});
+    }
+    const TextureUploadMip mip{0, {atlas.width, atlas.height, 1}, std::as_bytes(std::span{atlas.coverage})};
+    auto texture = uploadTexture(atlas.width, atlas.height, 1, VK_FORMAT_R8_UNORM, {}, std::span{&mip, 1},
+                                 "Overlay font atlas");
+    if (!texture) {
+        return std::unexpected(std::move(texture.error()));
+    }
+    // Replacing an atlas is rare (start-up); waiting for the GPU keeps the old one's lifetime simple.
+    if (overlayAtlas_.image != VK_NULL_HANDLE) {
+        {
+            std::lock_guard queueOrderLock(queueOrderMutex_);
+            vkDeviceWaitIdle(device_);
+        }
+        destroyOverlayAtlas();
+    }
+    overlayAtlas_ = *texture;
+    return {};
+}
+
+void VulkanContext::destroyOverlayAtlas() {
+    if (overlayAtlas_.view != VK_NULL_HANDLE) {
+        vkDestroyImageView(device_, overlayAtlas_.view, nullptr);
+    }
+    if (overlayAtlas_.image != VK_NULL_HANDLE) {
+        vmaDestroyImage(allocator_, overlayAtlas_.image, overlayAtlas_.allocation);
+    }
+    if (overlayAtlas_.descriptor.size != 0 && resourceArena_) {
+        [[maybe_unused]] const bool retired = resourceArena_->retire(overlayAtlas_.descriptor, 0);
+        resourceArena_->collect(0);
+    }
+    overlayAtlas_ = {};
+}
+
+void VulkanContext::setRenderScales(const RenderScaleConfig& scales) {
+    // Reflection history is stored on the reflection grid, so it cannot carry across a change
+    // of its resolution. The other effects keep no screen-space history.
+    if (scales.reflections != config_.scales.reflections) {
+        reflectionHistoryValid_ = false;
+    }
+    config_.scales = scales;
+}
+
 std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene, float orbitRadians,
                                                               const FreeLookCameraInput& cameraInput,
                                                               bool wireframe, bool showEnvironment,
                                                               bool cameraCut, float deltaSeconds,
                                                               const std::optional<std::filesystem::path>&
-                                                                  screenshotPath) {
+                                                                  screenshotPath,
+                                                              std::span<const OverlayQuad> overlay) {
     if (validationErrorCount_.load(std::memory_order_relaxed) != 0) {
         return std::unexpected(RendererError{RendererErrorCode::RuntimeFailure,
                                              "Vulkan validation reported an earlier renderer error"});
@@ -2450,12 +2944,57 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
         };
         recordInterval(visibilitySamples_, 0, 1);
         recordInterval(pbrShadowSamples_, 1, 2);
-        recordInterval(reflectionSamples_, 2, 3);
-        recordInterval(transparentSamples_, 3, 4);
-        recordInterval(exposureSamples_, 4, 5);
-        recordInterval(smaaSamples_, 5, 6);
-        recordInterval(presentationSamples_, 6, 7);
+        recordInterval(globalIlluminationSamples_, 2, 3);
+        recordInterval(reflectionSamples_, 3, 4);
+        recordInterval(transparentSamples_, 4, 5);
+        recordInterval(exposureSamples_, 5, 6);
+        recordInterval(smaaSamples_, 6, 7);
+        recordInterval(presentationSamples_, 7, 8);
         frame.timestampsPending = false;
+        if (const std::uint32_t count = giPassTimestampCount_[currentFrame_];
+            count > 1 && count == giPassNames_.size() + 1) {
+            std::array<std::uint64_t, kGiPassTimestampCapacity> passTimestamps{};
+            if (vkGetQueryPoolResults(device_, giPassQueryPool_, currentFrame_ * kGiPassTimestampCapacity, count,
+                                      sizeof(passTimestamps), passTimestamps.data(), sizeof(std::uint64_t),
+                                      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
+                for (std::uint32_t pass = 0; pass + 1 < count; ++pass) {
+                    giPassMillisecondSums_[pass] += static_cast<double>((passTimestamps[pass + 1] - passTimestamps[pass]) & mask) *
+                                                    static_cast<double>(timestampPeriodNanoseconds_) / 1'000'000.0;
+                }
+                ++giPassSampleFrames_;
+            }
+        }
+        giPassTimestampCount_[currentFrame_] = 0;
+    }
+    if (gi_.readbackPending[currentFrame_] && gi_.readback[currentFrame_].mapped != nullptr &&
+        vmaInvalidateAllocation(allocator_, gi_.readback[currentFrame_].allocation, 0, VK_WHOLE_SIZE) ==
+            VK_SUCCESS) {
+        std::array<std::uint32_t, 7> counters{};
+        std::memcpy(counters.data(), gi_.readback[currentFrame_].mapped, sizeof(counters));
+        bool overflowed = counters[5] != 0 || counters[6] != 0;
+        for (std::uint32_t cascade = 0; cascade < kGiCascadeCount; ++cascade) {
+            gi_.peakProbes[cascade] = std::max(gi_.peakProbes[cascade], counters[cascade]);
+            overflowed = overflowed || counters[cascade] > gi_.layout.probeCapacity[cascade];
+        }
+        // Keep the pools from overflowing by widening the probe spacing while any cascade runs
+        // over 85% full, and return towards the configured spacing once below 55%. Spacing
+        // only moves LOD boundaries, so most world-space probe history survives a change.
+        float occupancy = 0.0F;
+        for (std::uint32_t cascade = 0; cascade < kGiCascadeCount; ++cascade) {
+            occupancy = std::max(occupancy, static_cast<float>(counters[cascade]) /
+                                                static_cast<float>(gi_.layout.probeCapacity[cascade]));
+        }
+        if (overflowed || occupancy > 0.85F) {
+            gi_.spacingScale = std::min(gi_.spacingScale * (overflowed ? 1.15F : 1.03F), 4.0F);
+        } else if (occupancy < 0.55F) {
+            gi_.spacingScale = std::max(gi_.spacingScale * 0.99F, 1.0F);
+        }
+        if (overflowed && gi_.overflowFrames++ == 0) {
+            spdlog::warn("Split radiance cascades dropped probes (probes {}/{}/{}/{}, hash overflows {}, pool "
+                         "overflows {}); lower-detail GI near the affected surfaces",
+                         counters[0], counters[1], counters[2], counters[3], counters[5], counters[6]);
+        }
+        gi_.readbackPending[currentFrame_] = false;
     }
     if (frame.exposurePending && frame.exposureReadbackMapped != nullptr) {
         if (vmaInvalidateAllocation(allocator_, frame.exposureReadbackAllocation, 0, VK_WHOLE_SIZE) ==
@@ -2557,9 +3096,15 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
     bool cameraStateReset = false;
     if (cameraInput.enabled) {
         if (!freeLookCamera_.initialized || freeLookCamera_.sceneDescriptorIndex != scene.descriptorIndex) {
-            freeLookCamera_.position = camera.eye;
-            freeLookCamera_.yawRadians = std::atan2(camera.forward[1], camera.forward[0]);
-            freeLookCamera_.pitchRadians = std::asin(std::clamp(camera.forward[2], -1.0F, 1.0F));
+            if (config_.initialCamera) {
+                freeLookCamera_.position = config_.initialCamera->position;
+                freeLookCamera_.yawRadians = config_.initialCamera->yawRadians;
+                freeLookCamera_.pitchRadians = config_.initialCamera->pitchRadians;
+            } else {
+                freeLookCamera_.position = camera.eye;
+                freeLookCamera_.yawRadians = std::atan2(camera.forward[1], camera.forward[0]);
+                freeLookCamera_.pitchRadians = std::asin(std::clamp(camera.forward[2], -1.0F, 1.0F));
+            }
             freeLookCamera_.sceneDescriptorIndex = scene.descriptorIndex;
             freeLookCamera_.initialized = true;
             cameraStateReset = true;
@@ -2681,6 +3226,15 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
     const std::uint32_t previousFrame =
         (currentFrame_ + static_cast<std::uint32_t>(frames_.size()) - 1U) % static_cast<std::uint32_t>(frames_.size());
     const FrameTargets& previousTargets = frameTargets_[previousFrame];
+    const bool globalIllumination = config_.globalIllumination.splitRadianceCascades && scene.descriptorIndex != 0 &&
+                                    scene.tlasAddress != 0 && gi_.constants[0].buffer != VK_NULL_HANDLE;
+    // Cascade-0 history is keyed by world position, so it survives camera motion and cuts; it
+    // only restarts with a new scene or rebuilt GI resources.
+    const bool giHistoryValid =
+        globalIllumination && gi_.historyValid && gi_.historySceneIndex == scene.descriptorIndex;
+    // Below full resolution the sun shadows are traced in their own pass from the guide.
+    const bool scaledShadows = config_.sun.rayTracedShadows && scene.descriptorIndex != 0 && scene.tlasAddress != 0 &&
+                               config_.scales.shadows < 1.0F;
     const bool reflectionHistoryValid = tracedReflections && reflectionHistoryValid_ && !effectiveCameraCut &&
                                         previousTargets.initialized &&
                                         reflectionHistorySceneIndex_ == scene.descriptorIndex;
@@ -2689,7 +3243,10 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
         constants.tlasAddress = scene.tlasAddress;
         constants.instanceCount = scene.tlasInstanceCount;
         constants.flags = (tracedReflections ? kFrameFlagRayTracedReflections : 0U) |
-                          (reflectionHistoryValid ? kFrameFlagReflectionHistoryValid : 0U);
+                          (reflectionHistoryValid ? kFrameFlagReflectionHistoryValid : 0U) |
+                          (globalIllumination ? kFrameFlagGlobalIllumination : 0U) |
+                          (giHistoryValid ? kFrameFlagGiHistoryValid : 0U) |
+                          (scaledShadows ? kFrameFlagScaledShadows : 0U);
         constants.previousViewProjection = reflectionHistoryValid ? previousViewProjection_ : camera.mvp;
         const std::array<float, 3> previousEye = reflectionHistoryValid ? previousCameraPosition_ : camera.eye;
         constants.previousCameraPositionPixelSpread = {
@@ -2706,6 +3263,63 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
         constants.reflectionParameters = {static_cast<float>(config_.reflections.maximumHistoryFrames),
                                           config_.reflections.fireflyLuminance,
                                           config_.reflections.historyClampSigma, 0.0F};
+        // Reduced-resolution reflection cells trace from a different pixel each frame: a Halton
+        // (2, 3) point in the cell, cycling every 16 frames. Full-resolution cells use their centre.
+        std::uint32_t reflectionSampleOffset = 0x80008000U;
+        if (config_.scales.reflections < 1.0F) {
+            const auto halton = [](std::uint32_t index, std::uint32_t base) {
+                float fraction = 1.0F;
+                float value = 0.0F;
+                for (std::uint32_t remaining = index + 1U; remaining != 0U; remaining /= base) {
+                    fraction /= static_cast<float>(base);
+                    value += fraction * static_cast<float>(remaining % base);
+                }
+                return std::min(static_cast<std::uint32_t>(value * 65536.0F), 65535U);
+            };
+            reflectionSampleOffset =
+                halton(reflectionFrameIndex_ % 16U, 2) | (halton(reflectionFrameIndex_ % 16U, 3) << 16U);
+        }
+        const auto lastOpaqueMip = static_cast<float>(targets.opaqueHdr.mipLevels - 1);
+        constants.refractionParameters = {std::min(-std::log2(config_.scales.refraction), lastOpaqueMip),
+                                          lastOpaqueMip, 0.0F, 0.0F};
+        constants.scaledExtents = {packExtent(scaledGridExtent(swapchainExtent_, config_.scales.reflections)),
+                                   packExtent(scaledGridExtent(swapchainExtent_, config_.scales.globalIllumination)),
+                                   packExtent(scaledGridExtent(swapchainExtent_, config_.scales.shadows)),
+                                   reflectionSampleOffset};
+        constants.shadowTargets = {targets.sunDirect.storageDescriptorIndex,
+                                   targets.shadowMask.storageDescriptorIndex, 0U, 0U};
+        constants.giConstants = gi_.constants[gi_.parity].descriptorIndex;
+        constants.diffuseAlbedo = targets.diffuseAlbedo.storageDescriptorIndex;
+        constants.environmentSpecular = targets.environmentSpecular.storageDescriptorIndex;
+        const float pixelSpread = 2.0F * camera.tanHalfFov / static_cast<float>(swapchainExtent_.height);
+        constants.giParameters = {pixelSpread * config_.globalIllumination.probeSpacingPixels * gi_.spacingScale,
+                                  config_.globalIllumination.baseIntervalSpacings,
+                                  config_.globalIllumination.fireflyLuminance, 0.35F};
+        // An R2 offset per frame rotates every probe's ray directions so the per-probe history
+        // integrates the whole sphere rather than the same 1-ray-per-pixel pattern.
+        const auto r2 = [](std::uint32_t index, double alpha) {
+            const double value = 0.5 + alpha * static_cast<double>(index);
+            return static_cast<float>(value - std::floor(value));
+        };
+        // Each GI ray-grid cell traces one pixel per frame at a Halton (2, 3) offset, so over
+        // consecutive frames the traced pixels spread evenly through the cell.
+        const auto halton = [](std::uint32_t index, std::uint32_t base) {
+            float fraction = 1.0F;
+            float value = 0.0F;
+            for (std::uint32_t remaining = index + 1U; remaining != 0U; remaining /= base) {
+                fraction /= static_cast<float>(base);
+                value += fraction * static_cast<float>(remaining % base);
+            }
+            return value;
+        };
+        const auto fixedPoint = [](float value) {
+            return std::min(static_cast<std::uint32_t>(value * 65536.0F), 65535U);
+        };
+        constants.giRaySelection =
+            fixedPoint(halton(gi_.frameIndex % 64U, 2)) | (fixedPoint(halton(gi_.frameIndex % 64U, 3)) << 16U);
+        constants.giJitter = {r2(gi_.frameIndex, 0.7548776662466927), r2(gi_.frameIndex, 0.5698402909980532),
+                              static_cast<float>(config_.globalIllumination.maximumHistoryFrames),
+                              config_.globalIllumination.maximumSpecularScale};
         std::memcpy(frame.frameConstantsMapped, &constants, sizeof(constants));
         if (const VkResult flushed =
                 vmaFlushAllocation(allocator_, frame.frameConstantsAllocation, 0, VK_WHOLE_SIZE);
@@ -2924,7 +3538,7 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
     // Reflection targets live in GENERAL. They are first written by this frame's PBR pass; the
     // barrier also orders those writes after the frame two submissions ago read this slot's
     // history, and after the previous frame's reflection passes wrote the other slot.
-    std::array<VkImageMemoryBarrier2, 5> reflectionTargets{};
+    std::array<VkImageMemoryBarrier2, 9> reflectionTargets{};
     for (VkImageMemoryBarrier2& barrier : reflectionTargets) {
         barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
         barrier.srcStageMask = targets.initialized ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_2_NONE;
@@ -2944,6 +3558,10 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
     reflectionTargets[2].image = targets.reflectionRadiance.image;
     reflectionTargets[3].image = targets.reflectionHistory.image;
     reflectionTargets[4].image = targets.reflectionFiltered.image;
+    reflectionTargets[5].image = targets.diffuseAlbedo.image;
+    reflectionTargets[6].image = targets.environmentSpecular.image;
+    reflectionTargets[7].image = targets.sunDirect.image;
+    reflectionTargets[8].image = targets.shadowMask.image;
     VkMemoryBarrier2 previousReflections{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
     previousReflections.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     previousReflections.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
@@ -2960,8 +3578,48 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
     vkCmdDispatch(frame.commandBuffer, (swapchainExtent_.width + 7U) / 8U,
                   (swapchainExtent_.height + 7U) / 8U, 1);
     endLabel(frame.commandBuffer);
+    if (scaledShadows) {
+        // Both passes read what the previous one wrote (guide and sun term from PBR, then the
+        // mask), and the resolve read-modify-writes the HDR target PBR produced.
+        VkMemoryBarrier2 shadowStep{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        shadowStep.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        shadowStep.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        shadowStep.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        shadowStep.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        VkDependencyInfo shadowDependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        shadowDependency.memoryBarrierCount = 1;
+        shadowDependency.pMemoryBarriers = &shadowStep;
+        const VkExtent2D shadowGrid = scaledGridExtent(swapchainExtent_, config_.scales.shadows);
+        beginLabel(frame.commandBuffer, "Scaled sun shadows", {0.85F, 0.55F, 0.15F, 1.0F});
+        vkCmdPipelineBarrier2(frame.commandBuffer, &shadowDependency);
+        beginLabel(frame.commandBuffer, "Trace sun shadow rays", {0.85F, 0.55F, 0.15F, 1.0F});
+        vkCmdBindShadersEXT(frame.commandBuffer, 1, &kComputeStage, &sunShadowShader_);
+        vkCmdDispatch(frame.commandBuffer, (shadowGrid.width + 7U) / 8U, (shadowGrid.height + 7U) / 8U, 1);
+        endLabel(frame.commandBuffer);
+        vkCmdPipelineBarrier2(frame.commandBuffer, &shadowDependency);
+        beginLabel(frame.commandBuffer, "Upsample and apply sun shadows", {0.85F, 0.55F, 0.15F, 1.0F});
+        vkCmdBindShadersEXT(frame.commandBuffer, 1, &kComputeStage, &sunShadowResolveShader_);
+        vkCmdDispatch(frame.commandBuffer, (swapchainExtent_.width + 7U) / 8U,
+                      (swapchainExtent_.height + 7U) / 8U, 1);
+        endLabel(frame.commandBuffer);
+        endLabel(frame.commandBuffer);
+    }
     vkCmdWriteTimestamp2(frame.commandBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, timestampQueryPool_,
                          firstTimestampQuery + 2);
+
+    // GI runs before the reflections: its composite writes the occlusion ratio the reflection
+    // tracer applies to image-based lighting at its hits.
+    if (globalIllumination) {
+        recordSplitRadianceCascades(frame.commandBuffer, currentFrame_);
+        gi_.parity ^= 1U;
+        gi_.historyValid = true;
+        gi_.historySceneIndex = scene.descriptorIndex;
+        ++gi_.frameIndex;
+    } else {
+        gi_.historyValid = false;
+    }
+    vkCmdWriteTimestamp2(frame.commandBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, timestampQueryPool_,
+                         firstTimestampQuery + 3);
 
     if (tracedReflections) {
         beginLabel(frame.commandBuffer, "Ray-traced glossy reflections", {0.55F, 0.80F, 0.95F, 1.0F});
@@ -2975,23 +3633,34 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
         VkDependencyInfo stepDependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
         stepDependency.memoryBarrierCount = 1;
         stepDependency.pMemoryBarriers = &reflectionStep;
-        const std::array<std::pair<VkShaderEXT, const char*>, 4> reflectionPasses{
-            std::pair{reflectionTraceShader_, "Trace GGX reflection rays"},
-            std::pair{reflectionTemporalShader_, "Reflection temporal accumulation"},
-            std::pair{reflectionFilterShader_, "Reflection spatial filter"},
-            std::pair{reflectionCompositeShader_, "Reflection filter and composite"}};
+        // Every pass but the composite runs on the scaled reflection grid. At full resolution the
+        // composite runs the second a-trous iteration; below it, that iteration runs on the grid
+        // and the composite only upsamples.
+        const VkExtent2D reflectionGrid = scaledGridExtent(swapchainExtent_, config_.scales.reflections);
+        const bool reducedReflections =
+            reflectionGrid.width != swapchainExtent_.width || reflectionGrid.height != swapchainExtent_.height;
+        std::vector<std::pair<VkShaderEXT, const char*>> reflectionPasses{
+            {reflectionTraceShader_, "Trace GGX reflection rays"},
+            {reflectionTemporalShader_, "Reflection temporal accumulation"},
+            {reflectionFilterShader_, "Reflection spatial filter"}};
+        if (reducedReflections) {
+            reflectionPasses.emplace_back(reflectionSecondFilterShader_, "Reflection second spatial filter");
+            reflectionPasses.emplace_back(reflectionCompositeShader_, "Reflection upsample and composite");
+        } else {
+            reflectionPasses.emplace_back(reflectionCompositeShader_, "Reflection filter and composite");
+        }
         for (const auto& [shader, name] : reflectionPasses) {
+            const VkExtent2D passExtent = shader == reflectionCompositeShader_ ? swapchainExtent_ : reflectionGrid;
             vkCmdPipelineBarrier2(frame.commandBuffer, &stepDependency);
             beginLabel(frame.commandBuffer, name, {0.55F, 0.80F, 0.95F, 1.0F});
             vkCmdBindShadersEXT(frame.commandBuffer, 1, &kComputeStage, &shader);
-            vkCmdDispatch(frame.commandBuffer, (swapchainExtent_.width + 7U) / 8U,
-                          (swapchainExtent_.height + 7U) / 8U, 1);
+            vkCmdDispatch(frame.commandBuffer, (passExtent.width + 7U) / 8U, (passExtent.height + 7U) / 8U, 1);
             endLabel(frame.commandBuffer);
         }
         endLabel(frame.commandBuffer);
     }
     vkCmdWriteTimestamp2(frame.commandBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, timestampQueryPool_,
-                         firstTimestampQuery + 3);
+                         firstTimestampQuery + 4);
 
     beginLabel(frame.commandBuffer, "Forward transparency and transmission", {0.25F, 0.70F, 0.90F, 1.0F});
     FramePushData forwardPushData = pushData;
@@ -3000,16 +3669,18 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
     VkPushDataInfoEXT forwardPushInfo{VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT};
     forwardPushInfo.offset = 0;
     forwardPushInfo.data = {&forwardPushData, sizeof(forwardPushData)};
-    vkCmdPushDataEXT(frame.commandBuffer, &forwardPushInfo);
+    // The forward pass draws only the scene's transparent meshlets, in sorted order.
+    forwardPushData.meshletCount = scene.transparentDrawCount;
 
     if (scene.descriptorIndex != 0 && scene.transparentSortDescriptorIndex != 0 &&
-        scene.transparentSortBuffer != VK_NULL_HANDLE) {
+        scene.transparentSortBuffer != VK_NULL_HANDLE && scene.transparentDrawCount != 0) {
+        beginLabel(frame.commandBuffer, "Sort transparent meshlets", {0.25F, 0.70F, 0.90F, 1.0F});
         VkBufferMemoryBarrier2 sortForCompute{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
         sortForCompute.srcStageMask =
             VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT;
         sortForCompute.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
         sortForCompute.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-        sortForCompute.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        sortForCompute.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
         sortForCompute.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         sortForCompute.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         sortForCompute.buffer = scene.transparentSortBuffer;
@@ -3019,7 +3690,67 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
         sortDependency.pBufferMemoryBarriers = &sortForCompute;
         vkCmdPipelineBarrier2(frame.commandBuffer, &sortDependency);
         vkCmdBindShadersEXT(frame.commandBuffer, 1, &kComputeStage, &transparentSortShader_);
-        vkCmdDispatch(frame.commandBuffer, 1, 1, 1);
+
+        // Mirrors SortPushData in transparent_sort.slang.
+        struct SortPushData {
+            std::uint32_t sceneDescriptorIndex;
+            std::uint32_t sortDescriptorIndex;
+            std::uint32_t count;
+            std::uint32_t paddedCount;
+            std::uint32_t mode;
+            std::uint32_t stageSize;
+            std::uint32_t stageStride;
+            std::uint32_t unused;
+            std::array<float, 4> cameraPosition;
+            std::array<float, 4> cameraForward;
+        };
+        static_assert(sizeof(SortPushData) == 64);
+        constexpr std::uint32_t kSharedSortCapacity = 4096;
+        SortPushData sortPush{scene.descriptorIndex,
+                              scene.transparentSortDescriptorIndex,
+                              scene.transparentDrawCount,
+                              std::bit_ceil(scene.transparentDrawCount),
+                              0,
+                              0,
+                              0,
+                              0,
+                              {camera.eye[0], camera.eye[1], camera.eye[2], 0.0F},
+                              {camera.forward[0], camera.forward[1], camera.forward[2], 0.0F}};
+        const auto pushSort = [&] {
+            VkPushDataInfoEXT sortPushInfo{VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT};
+            sortPushInfo.data = {&sortPush, sizeof(sortPush)};
+            vkCmdPushDataEXT(frame.commandBuffer, &sortPushInfo);
+        };
+        if (sortPush.paddedCount <= kSharedSortCapacity) {
+            pushSort();
+            vkCmdDispatch(frame.commandBuffer, 1, 1, 1);
+        } else {
+            // Global bitonic sort: one dispatch per compare-exchange stage.
+            VkMemoryBarrier2 stageBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+            stageBarrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            stageBarrier.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+            stageBarrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            stageBarrier.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+            VkDependencyInfo stageDependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            stageDependency.memoryBarrierCount = 1;
+            stageDependency.pMemoryBarriers = &stageBarrier;
+            const std::uint32_t groups = (sortPush.paddedCount + 1023U) / 1024U;
+            const auto stage = [&](std::uint32_t mode, std::uint32_t size, std::uint32_t stride) {
+                sortPush.mode = mode;
+                sortPush.stageSize = size;
+                sortPush.stageStride = stride;
+                pushSort();
+                vkCmdDispatch(frame.commandBuffer, groups, 1, 1);
+                vkCmdPipelineBarrier2(frame.commandBuffer, &stageDependency);
+            };
+            stage(1, 0, 0);
+            for (std::uint32_t size = 2; size <= sortPush.paddedCount; size <<= 1U) {
+                for (std::uint32_t stride = size >> 1U; stride > 0; stride >>= 1U) {
+                    stage(2, size, stride);
+                }
+            }
+            stage(3, 0, 0);
+        }
         VkBufferMemoryBarrier2 sortForForward = sortForCompute;
         sortForForward.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
         sortForForward.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
@@ -3028,7 +3759,9 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
         sortForForward.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
         sortDependency.pBufferMemoryBarriers = &sortForForward;
         vkCmdPipelineBarrier2(frame.commandBuffer, &sortDependency);
+        endLabel(frame.commandBuffer);
     }
+    vkCmdPushDataEXT(frame.commandBuffer, &forwardPushInfo);
 
     std::array<VkImageMemoryBarrier2, 3> toForwardCopy{};
     toForwardCopy[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
@@ -3050,6 +3783,7 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
         targets.initialized ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
     toForwardCopy[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     toForwardCopy[1].image = targets.opaqueHdr.image;
+    toForwardCopy[1].subresourceRange.levelCount = VK_REMAINING_MIP_LEVELS;
     toForwardCopy[2] = toForwardCopy[0];
     toForwardCopy[2].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     toForwardCopy[2].srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
@@ -3077,7 +3811,48 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
     opaqueCopy.pRegions = &opaqueCopyRegion;
     vkCmdCopyImage2(frame.commandBuffer, &opaqueCopy);
 
-    std::array<VkImageMemoryBarrier2, 2> toForward{};
+    // Box-filter the copy down its mip chain; refraction reads the configured level and rough
+    // transmission blurs further down it.
+    const std::uint32_t opaqueMips = targets.opaqueHdr.mipLevels;
+    beginLabel(frame.commandBuffer, "Downsample refraction copy", {0.25F, 0.70F, 0.90F, 1.0F});
+    for (std::uint32_t level = 1; level < opaqueMips; ++level) {
+        VkImageMemoryBarrier2 toSource{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        toSource.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT;
+        toSource.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        toSource.dstStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
+        toSource.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+        toSource.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        toSource.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        toSource.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toSource.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toSource.image = targets.opaqueHdr.image;
+        toSource.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, level - 1, 1, 0, 1};
+        VkDependencyInfo mipDependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        mipDependency.imageMemoryBarrierCount = 1;
+        mipDependency.pImageMemoryBarriers = &toSource;
+        vkCmdPipelineBarrier2(frame.commandBuffer, &mipDependency);
+        const auto mipExtent = [&](std::uint32_t mip) {
+            return VkOffset3D{static_cast<std::int32_t>(std::max(swapchainExtent_.width >> mip, 1U)),
+                              static_cast<std::int32_t>(std::max(swapchainExtent_.height >> mip, 1U)), 1};
+        };
+        VkImageBlit2 blit{VK_STRUCTURE_TYPE_IMAGE_BLIT_2};
+        blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level - 1, 0, 1};
+        blit.srcOffsets[1] = mipExtent(level - 1);
+        blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1};
+        blit.dstOffsets[1] = mipExtent(level);
+        VkBlitImageInfo2 blitInfo{VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2};
+        blitInfo.srcImage = targets.opaqueHdr.image;
+        blitInfo.srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        blitInfo.dstImage = targets.opaqueHdr.image;
+        blitInfo.dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        blitInfo.regionCount = 1;
+        blitInfo.pRegions = &blit;
+        blitInfo.filter = VK_FILTER_LINEAR;
+        vkCmdBlitImage2(frame.commandBuffer, &blitInfo);
+    }
+    endLabel(frame.commandBuffer);
+
+    std::array<VkImageMemoryBarrier2, 3> toForward{};
     toForward[0] = toForwardCopy[0];
     toForward[0].srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
     toForward[0].srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
@@ -3093,7 +3868,15 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
     toForward[1].dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
     toForward[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     toForward[1].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    dependency.imageMemoryBarrierCount = static_cast<std::uint32_t>(toForward.size());
+    // The last mip was only written; every level above it was also read by the next blit.
+    toForward[1].srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT;
+    toForward[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, opaqueMips - 1, 1, 0, 1};
+    toForward[2] = toForward[1];
+    toForward[2].srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
+    toForward[2].srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+    toForward[2].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    toForward[2].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, opaqueMips - 1, 0, 1};
+    dependency.imageMemoryBarrierCount = static_cast<std::uint32_t>(opaqueMips > 1 ? 3 : 2);
     dependency.pImageMemoryBarriers = toForward.data();
     vkCmdPipelineBarrier2(frame.commandBuffer, &dependency);
 
@@ -3144,7 +3927,7 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
     vkCmdPipelineBarrier2(frame.commandBuffer, &dependency);
     endLabel(frame.commandBuffer);
     vkCmdWriteTimestamp2(frame.commandBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, timestampQueryPool_,
-                         firstTimestampQuery + 4);
+                         firstTimestampQuery + 5);
 
     beginLabel(frame.commandBuffer, "Histogram exposure", {0.70F, 0.35F, 0.85F, 1.0F});
     VkBufferMemoryBarrier2 exposureToClear{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
@@ -3247,7 +4030,7 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
     vkCmdPipelineBarrier2(frame.commandBuffer, &exposureDependency);
     endLabel(frame.commandBuffer);
     vkCmdWriteTimestamp2(frame.commandBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, timestampQueryPool_,
-                         firstTimestampQuery + 5);
+                         firstTimestampQuery + 6);
 
     beginLabel(frame.commandBuffer, "Display transform and SMAA resolve", {0.20F, 0.65F, 0.95F, 1.0F});
     VkImageMemoryBarrier2 toneMappedToWrite{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
@@ -3423,7 +4206,7 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
     }
     endLabel(frame.commandBuffer);
     vkCmdWriteTimestamp2(frame.commandBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, timestampQueryPool_,
-                         firstTimestampQuery + 6);
+                         firstTimestampQuery + 7);
 
     beginLabel(frame.commandBuffer, "Present display-linear image", {0.25F, 0.75F, 0.45F, 1.0F});
     VkImageMemoryBarrier2 toPresentPass{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
@@ -3468,6 +4251,50 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
     vkCmdBindShadersEXT(frame.commandBuffer, static_cast<std::uint32_t>(kGraphicsStages.size()),
                         kGraphicsStages.data(), presentShaders.data());
     vkCmdDrawMeshTasksEXT(frame.commandBuffer, 1, 1, 1);
+    // The overlay is composited after the screenshot copy, so captures never include it.
+    if (!overlay.empty() && overlayAtlas_.image != VK_NULL_HANDLE && frame.overlayQuadsMapped != nullptr) {
+        const auto quadCount = static_cast<std::uint32_t>(std::min<std::size_t>(overlay.size(), kOverlayQuadCapacity));
+        auto* quads = static_cast<GpuOverlayQuad*>(frame.overlayQuadsMapped);
+        for (std::uint32_t index = 0; index < quadCount; ++index) {
+            quads[index] = {overlay[index].rect, overlay[index].uv, overlay[index].color, {}};
+        }
+        if (vmaFlushAllocation(allocator_, frame.overlayQuadsAllocation, 0, sizeof(GpuOverlayQuad) * quadCount) ==
+            VK_SUCCESS) {
+            beginLabel(frame.commandBuffer, "Settings overlay", {0.95F, 0.95F, 0.95F, 1.0F});
+            // Premultiplied alpha.
+            constexpr VkBool32 kOverlayBlend = VK_TRUE;
+            vkCmdSetColorBlendEnableEXT(frame.commandBuffer, 0, 1, &kOverlayBlend);
+            const VkColorBlendEquationEXT overlayBlendEquation{
+                VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD,
+                VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD};
+            vkCmdSetColorBlendEquationEXT(frame.commandBuffer, 0, 1, &overlayBlendEquation);
+            // Mirrors OverlayPushData in overlay.slang.
+            struct OverlayPushData {
+                std::uint32_t quadDescriptorIndex;
+                std::uint32_t atlasDescriptorIndex;
+                std::uint32_t quadCount;
+                std::uint32_t outputMode;
+                std::array<float, 2> inverseOutputSize;
+                std::array<float, 2> unused;
+            };
+            const OverlayPushData overlayPush{frame.overlayQuadsDescriptorIndex,
+                                              overlayAtlas_.descriptorIndex,
+                                              quadCount,
+                                              outputMode,
+                                              {1.0F / static_cast<float>(swapchainExtent_.width),
+                                               1.0F / static_cast<float>(swapchainExtent_.height)},
+                                              {}};
+            VkPushDataInfoEXT overlayPushInfo{VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT};
+            overlayPushInfo.data = {&overlayPush, sizeof(overlayPush)};
+            vkCmdPushDataEXT(frame.commandBuffer, &overlayPushInfo);
+            const std::array<VkShaderEXT, 4> overlayShaders{VK_NULL_HANDLE, VK_NULL_HANDLE, overlayMeshShader_,
+                                                            overlayFragmentShader_};
+            vkCmdBindShadersEXT(frame.commandBuffer, static_cast<std::uint32_t>(kGraphicsStages.size()),
+                                kGraphicsStages.data(), overlayShaders.data());
+            vkCmdDrawMeshTasksEXT(frame.commandBuffer, (quadCount + 31U) / 32U, 1, 1);
+            endLabel(frame.commandBuffer);
+        }
+    }
     vkCmdEndRendering(frame.commandBuffer);
     endLabel(frame.commandBuffer);
 
@@ -3484,7 +4311,7 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
     dependency.pImageMemoryBarriers = &toPresent;
     vkCmdPipelineBarrier2(frame.commandBuffer, &dependency);
     vkCmdWriteTimestamp2(frame.commandBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, timestampQueryPool_,
-                         firstTimestampQuery + 7);
+                         firstTimestampQuery + 8);
     endLabel(frame.commandBuffer);
     vkEndCommandBuffer(frame.commandBuffer);
 
@@ -3636,6 +4463,10 @@ RendererMetrics VulkanContext::metrics() const {
     result.visibilityMilliseconds = visibilitySamples_;
     result.pbrShadowMilliseconds = pbrShadowSamples_;
     result.reflectionMilliseconds = reflectionSamples_;
+    result.globalIlluminationMilliseconds = globalIlluminationSamples_;
+    result.globalIlluminationBytes = gi_.layout.totalBytes();
+    result.globalIlluminationPeakProbes = gi_.peakProbes;
+    result.globalIlluminationOverflowFrames = gi_.overflowFrames;
     result.transparentMilliseconds = transparentSamples_;
     result.exposureMilliseconds = exposureSamples_;
     result.smaaMilliseconds = smaaSamples_;
@@ -5115,24 +5946,75 @@ std::expected<SceneBinding, RendererError> VulkanContext::uploadSceneCache(Prepa
         return std::unexpected(RendererError{RendererErrorCode::AssetFailure, "scene upload was cancelled"});
     }
 
+    // Transparency is a property of the material and meshlet LOD, so the forward pass's draw
+    // list is fixed per scene: find it once here and only sort it per frame. This mirrors the
+    // forward mesh shader's own test (alpha blend or transmission, LOD 0).
+    std::vector<std::uint32_t> transparentDraws;
+    for (std::uint64_t drawIndex = 0; drawIndex < header.drawCount; ++drawIndex) {
+        assets::CookedDraw draw;
+        std::memcpy(&draw, bytes.data() + header.drawOffset + drawIndex * sizeof(draw), sizeof(draw));
+        if (draw.meshletIndex >= header.meshletCount) {
+            continue;
+        }
+        assets::CookedMeshlet meshlet;
+        std::memcpy(&meshlet, bytes.data() + header.meshletOffset + std::uint64_t{draw.meshletIndex} * sizeof(meshlet),
+                    sizeof(meshlet));
+        if (meshlet.lodLevel != 0 || meshlet.primitiveIndex >= header.primitiveCount) {
+            continue;
+        }
+        assets::CookedPrimitive primitive;
+        std::memcpy(&primitive,
+                    bytes.data() + header.primitiveOffset + std::uint64_t{meshlet.primitiveIndex} * sizeof(primitive),
+                    sizeof(primitive));
+        if (primitive.materialIndex >= header.materialCount) {
+            continue;
+        }
+        assets::CookedMaterial material;
+        std::memcpy(&material,
+                    bytes.data() + header.materialOffset + std::uint64_t{primitive.materialIndex} * sizeof(material),
+                    sizeof(material));
+        const bool blended = (static_cast<std::uint32_t>(material.flags) &
+                              static_cast<std::uint32_t>(assets::CookedMaterialFlags::AlphaBlend)) != 0;
+        if (blended || material.optical[2] > 0.0F) {
+            transparentDraws.push_back(static_cast<std::uint32_t>(drawIndex));
+        }
+    }
+    scene.transparentDrawCount = static_cast<std::uint32_t>(transparentDraws.size());
+    const VkDeviceSize transparentCount = transparentDraws.size();
+    const VkDeviceSize paddedTransparentCount = std::bit_ceil(std::max<VkDeviceSize>(transparentCount, 1));
     VkBufferCreateInfo sortBufferInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    sortBufferInfo.size = std::max<VkDeviceSize>(16, header.drawCount * 16U);
+    // Sorted indices, the static list, then (key, draw) pairs; see transparent_sort.slang.
+    sortBufferInfo.size = std::max<VkDeviceSize>(16, (transparentCount * 2 + paddedTransparentCount * 2) * 4);
     sortBufferInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     sortBufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     VmaAllocationCreateInfo sortAllocationInfo{};
-    sortAllocationInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-    if (const VkResult result =
-            vmaCreateBuffer(allocator_, &sortBufferInfo, &sortAllocationInfo, &scene.transparentSortBuffer,
-                            &scene.transparentSortAllocation, nullptr);
-        result != VK_SUCCESS) {
+    sortAllocationInfo.usage = VMA_MEMORY_USAGE_AUTO;
+    sortAllocationInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    VmaAllocationInfo sortAllocation{};
+    VkResult sortResult = vmaCreateBuffer(allocator_, &sortBufferInfo, &sortAllocationInfo,
+                                          &scene.transparentSortBuffer, &scene.transparentSortAllocation,
+                                          &sortAllocation);
+    if (sortResult == VK_SUCCESS && sortAllocation.pMappedData == nullptr) {
+        sortResult = VK_ERROR_MEMORY_MAP_FAILED;
+    }
+    if (sortResult == VK_SUCCESS && !transparentDraws.empty()) {
+        std::memcpy(static_cast<std::byte*>(sortAllocation.pMappedData) + transparentCount * 4,
+                    transparentDraws.data(), transparentCount * 4);
+        sortResult = vmaFlushAllocation(allocator_, scene.transparentSortAllocation, 0, VK_WHOLE_SIZE);
+    }
+    if (sortResult != VK_SUCCESS) {
+        if (scene.transparentSortBuffer != VK_NULL_HANDLE) {
+            vmaDestroyBuffer(allocator_, scene.transparentSortBuffer, scene.transparentSortAllocation);
+            scene.transparentSortBuffer = VK_NULL_HANDLE;
+        }
+        const VkResult failure = sortResult;
         vmaDestroyBuffer(allocator_, scene.buffer, scene.allocation);
         releaseDescriptor();
         return std::unexpected(
             RendererError{RendererErrorCode::RuntimeFailure,
-                          resultMessage("allocating transparent radix-sort storage", result)});
+                          resultMessage("allocating transparent draw sort storage", failure)});
     }
-    nameObject(device_, VK_OBJECT_TYPE_BUFFER, scene.transparentSortBuffer,
-               "Transparent draw radix-sort storage");
+    nameObject(device_, VK_OBJECT_TYPE_BUFFER, scene.transparentSortBuffer, "Transparent draw sort storage");
     auto sortDescriptor = uploadBufferDescriptor(scene.transparentSortBuffer, sortBufferInfo.size,
                                                  "Upload transparent sort descriptor");
     if (!sortDescriptor) {
@@ -5169,6 +6051,7 @@ std::expected<SceneBinding, RendererError> VulkanContext::uploadSceneCache(Prepa
                                .tlasInstanceCount = scene.tlasInstanceCount,
                                .transparentSortDescriptorIndex = scene.transparentSortDescriptorIndex,
                                .meshletCount = scene.meshletCount,
+                               .transparentDrawCount = scene.transparentDrawCount,
                                .transparentSortBuffer = scene.transparentSortBuffer,
                                .center = scene.center,
                                .halfExtent = scene.halfExtent};
@@ -6327,6 +7210,13 @@ VulkanContext::createInfrastructure(const VkPhysicalDeviceDescriptorHeapProperti
                                              capabilities.deviceName, capabilities.driverVersion});
     }
     nameObject(device_, VK_OBJECT_TYPE_QUERY_POOL, timestampQueryPool_, "Frame GPU timestamps");
+    queryInfo.queryCount = static_cast<std::uint32_t>(frames_.size()) * kGiPassTimestampCapacity;
+    if (vkCreateQueryPool(device_, &queryInfo, nullptr, &giPassQueryPool_) != VK_SUCCESS) {
+        return std::unexpected(RendererError{RendererErrorCode::RuntimeFailure,
+                                             "failed to create the GI pass timestamp query pool",
+                                             capabilities.deviceName, capabilities.driverVersion});
+    }
+    nameObject(device_, VK_OBJECT_TYPE_QUERY_POOL, giPassQueryPool_, "GI pass GPU timestamps");
 
     auto createHeap = [&](GpuHeap& heap, std::uint64_t size, std::uint64_t alignment,
                           std::uint64_t reservedOffset, std::uint64_t reservedSize) -> VkResult {
@@ -6568,6 +7458,7 @@ void VulkanContext::shutdown() {
             vkQueueWaitIdle(graphicsQueue_);
         }
         destroySwapchain();
+        destroyOverlayAtlas();
         for (FrameState& frame : frames_) {
             if (frame.frameConstants != VK_NULL_HANDLE && allocator_ != VK_NULL_HANDLE) {
                 vmaDestroyBuffer(allocator_, frame.frameConstants, frame.frameConstantsAllocation);
@@ -6576,6 +7467,14 @@ void VulkanContext::shutdown() {
             if (frame.frameConstantsDescriptor.size != 0 && resourceArena_) {
                 [[maybe_unused]] const bool retired = resourceArena_->retire(frame.frameConstantsDescriptor, 0);
                 frame.frameConstantsDescriptor = {};
+            }
+            if (frame.overlayQuads != VK_NULL_HANDLE && allocator_ != VK_NULL_HANDLE) {
+                vmaDestroyBuffer(allocator_, frame.overlayQuads, frame.overlayQuadsAllocation);
+                frame.overlayQuads = VK_NULL_HANDLE;
+            }
+            if (frame.overlayQuadsDescriptor.size != 0 && resourceArena_) {
+                [[maybe_unused]] const bool retired = resourceArena_->retire(frame.overlayQuadsDescriptor, 0);
+                frame.overlayQuadsDescriptor = {};
             }
             if (frame.exposureReadback != VK_NULL_HANDLE && allocator_ != VK_NULL_HANDLE) {
                 vmaDestroyBuffer(allocator_, frame.exposureReadback, frame.exposureReadbackAllocation);
@@ -6603,6 +7502,21 @@ void VulkanContext::shutdown() {
         if (timestampQueryPool_ != VK_NULL_HANDLE) {
             vkDestroyQueryPool(device_, timestampQueryPool_, nullptr);
             timestampQueryPool_ = VK_NULL_HANDLE;
+        }
+        if (giPassQueryPool_ != VK_NULL_HANDLE) {
+            vkDestroyQueryPool(device_, giPassQueryPool_, nullptr);
+            giPassQueryPool_ = VK_NULL_HANDLE;
+        }
+        if (giPassSampleFrames_ != 0) {
+            std::string report;
+            double total = 0.0;
+            for (std::size_t pass = 0; pass < giPassNames_.size(); ++pass) {
+                const double average = giPassMillisecondSums_[pass] / static_cast<double>(giPassSampleFrames_);
+                total += average;
+                report += std::format("\n  {:7.3f} ms  {}", average, giPassNames_[pass]);
+            }
+            spdlog::info("Split radiance cascade passes, mean over {} frames ({:.3f} ms):{}", giPassSampleFrames_,
+                         total, report);
         }
         if (smokeShader_ != VK_NULL_HANDLE) {
             vkDestroyShaderEXT(device_, smokeShader_, nullptr);
@@ -6673,10 +7587,23 @@ void VulkanContext::shutdown() {
             presentFragmentShader_ = VK_NULL_HANDLE;
         }
         for (VkShaderEXT* shader : {&reflectionTraceShader_, &reflectionTemporalShader_, &reflectionFilterShader_,
-                                    &reflectionCompositeShader_}) {
+                                    &reflectionSecondFilterShader_,
+                                    &reflectionCompositeShader_, &sunShadowShader_, &sunShadowResolveShader_,
+                                    &overlayMeshShader_, &overlayFragmentShader_, &giInsertPixelsShader_,
+                                    &giCountPixelsShader_,
+                                    &giTraceShader_, &giCompositeShader_}) {
             if (*shader != VK_NULL_HANDLE) {
                 vkDestroyShaderEXT(device_, *shader, nullptr);
                 *shader = VK_NULL_HANDLE;
+            }
+        }
+        for (auto* shaders : {&giAssignShaders_, &giInsertParentsShaders_, &giLinkShaders_, &giOffsetsShaders_,
+                              &giMergeShaders_}) {
+            for (VkShaderEXT& shader : *shaders) {
+                if (shader != VK_NULL_HANDLE) {
+                    vkDestroyShaderEXT(device_, shader, nullptr);
+                    shader = VK_NULL_HANDLE;
+                }
             }
         }
         if (allocator_ != VK_NULL_HANDLE) {
@@ -6808,6 +7735,12 @@ void VulkanContext::shutdown() {
     computeQueue_ = VK_NULL_HANDLE;
     transferQueue_ = VK_NULL_HANDLE;
     currentFrame_ = 0;
+    if (freeLookCamera_.initialized) {
+        constexpr float kDegrees = 180.0F / 3.14159265358979323846F;
+        spdlog::info("Free-look camera: --camera {:.3f},{:.3f},{:.3f},{:.2f},{:.2f}", freeLookCamera_.position[0],
+                     freeLookCamera_.position[1], freeLookCamera_.position[2],
+                     freeLookCamera_.yawRadians * kDegrees, freeLookCamera_.pitchRadians * kDegrees);
+    }
     freeLookCamera_ = {};
     nextGraphicsTimelineValue_ = 1;
     uploadStagingCapacity_ = 0;
@@ -6832,6 +7765,7 @@ void VulkanContext::shutdown() {
     visibilitySamples_.clear();
     pbrShadowSamples_.clear();
     reflectionSamples_.clear();
+    globalIlluminationSamples_.clear();
     transparentSamples_.clear();
     exposureSamples_.clear();
     smaaSamples_.clear();

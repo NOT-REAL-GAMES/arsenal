@@ -11,6 +11,8 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+set(SDL_X11_XTEST OFF CACHE BOOL "" FORCE)
+
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(CompilerWarnings)
 include(Dependencies)
@@ -20,6 +22,7 @@ add_library(arsenal_core STATIC
     src/renderer/descriptor_heap_allocator.cpp
     src/renderer/dynamic_resolution.cpp
     src/renderer/frame_pipeline.cpp
+    src/renderer/radiance_cascades.cpp
     src/renderer/render_graph.cpp
     src/assets/cache.cpp
     src/assets/environment_cache.cpp
@@ -73,10 +76,22 @@ if(NOT MSVC)
     target_compile_options(arsenal_runtime PRIVATE -Wno-missing-field-initializers)
 endif()
 
+add_library(arsenal_ui STATIC src/app/font_atlas.cpp src/app/overlay_ui.cpp)
+add_library(arsenal::ui ALIAS arsenal_ui)
+target_include_directories(arsenal_ui PUBLIC include src)
+target_link_libraries(arsenal_ui PRIVATE arsenal_stb_truetype)
+arsenal_set_project_warnings(arsenal_ui)
+
 add_executable(arsenal src/app/main.cpp src/platform/cli.cpp)
 target_include_directories(arsenal PRIVATE src)
-target_link_libraries(arsenal PRIVATE arsenal::runtime SDL3::SDL3-static spdlog::spdlog)
+target_link_libraries(arsenal PRIVATE arsenal::runtime arsenal::ui SDL3::SDL3-static spdlog::spdlog)
 arsenal_set_project_warnings(arsenal)
+# The overlay font ships next to the executable, like the compiled shaders.
+add_custom_command(TARGET arsenal POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:arsenal>/fonts"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${ARSENAL_OVERLAY_FONT}" "$<TARGET_FILE_DIR:arsenal>/fonts/"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${dejavu_fonts_SOURCE_DIR}/LICENSE"
+            "$<TARGET_FILE_DIR:arsenal>/fonts/DejaVu-LICENSE")
 
 if(ARSENAL_BUILD_TOOLS)
     add_executable(arsenal_cook src/tools/cook_main.cpp)
@@ -102,7 +117,8 @@ arsenal_add_slang_shader(arsenal_shader_reflection_trace
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/proxima_ggx.slang"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/ray_tracing.slang"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/scene_common.slang"
-    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/reflection_common.slang")
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/reflection_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/hit_shading.slang")
 arsenal_add_slang_shader(arsenal_shader_reflection_temporal
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/reflection_temporal.slang" compute main
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/proxima_ggx.slang"
@@ -121,17 +137,108 @@ arsenal_add_slang_shader(arsenal_shader_reflection_composite
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/ray_tracing.slang"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/scene_common.slang"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/reflection_common.slang")
+arsenal_add_slang_shader(arsenal_shader_sun_shadow
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/sun_shadow.slang" compute main
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/proxima_ggx.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/ray_tracing.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/scene_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/reflection_common.slang")
+arsenal_add_slang_shader(arsenal_shader_sun_shadow_resolve
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/sun_shadow_resolve.slang" compute main
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/proxima_ggx.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/ray_tracing.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/scene_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/reflection_common.slang")
+arsenal_add_slang_shader(arsenal_shader_overlay_mesh
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/overlay.slang" mesh meshMain)
+arsenal_add_slang_shader(arsenal_shader_overlay_fragment
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/overlay.slang" fragment fragmentMain)
+arsenal_add_slang_shader(arsenal_shader_gi_insert_pixels
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/gi_insert_pixels.slang" compute main
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/proxima_ggx.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/ray_tracing.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/scene_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/reflection_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/gi_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/hit_shading.slang")
+arsenal_add_slang_shader(arsenal_shader_gi_assign
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/gi_assign.slang" compute main
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/proxima_ggx.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/ray_tracing.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/scene_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/reflection_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/gi_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/hit_shading.slang")
+arsenal_add_slang_shader(arsenal_shader_gi_count_pixels
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/gi_count_pixels.slang" compute main
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/proxima_ggx.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/ray_tracing.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/scene_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/reflection_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/gi_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/hit_shading.slang")
+arsenal_add_slang_shader(arsenal_shader_gi_insert_parents
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/gi_insert_parents.slang" compute main
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/proxima_ggx.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/ray_tracing.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/scene_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/reflection_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/gi_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/hit_shading.slang")
+arsenal_add_slang_shader(arsenal_shader_gi_link
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/gi_link.slang" compute main
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/proxima_ggx.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/ray_tracing.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/scene_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/reflection_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/gi_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/hit_shading.slang")
+arsenal_add_slang_shader(arsenal_shader_gi_offsets
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/gi_offsets.slang" compute main
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/proxima_ggx.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/ray_tracing.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/scene_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/reflection_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/gi_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/hit_shading.slang")
+arsenal_add_slang_shader(arsenal_shader_gi_trace
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/gi_trace.slang" compute main
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/proxima_ggx.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/ray_tracing.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/scene_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/reflection_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/gi_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/hit_shading.slang")
+arsenal_add_slang_shader(arsenal_shader_gi_merge
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/gi_merge.slang" compute main
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/proxima_ggx.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/ray_tracing.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/scene_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/reflection_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/gi_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/hit_shading.slang")
+arsenal_add_slang_shader(arsenal_shader_gi_composite
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/gi_composite.slang" compute main
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/proxima_ggx.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/ray_tracing.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/scene_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/reflection_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/gi_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/hit_shading.slang")
 arsenal_add_slang_shader(arsenal_shader_transparent_sort
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/transparent_sort.slang" compute main)
 arsenal_add_slang_shader(arsenal_shader_forward_task
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/forward.slang" amplification taskMain
-    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/proxima_ggx.slang")
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/proxima_ggx.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/ray_tracing.slang")
 arsenal_add_slang_shader(arsenal_shader_forward_mesh
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/forward.slang" mesh meshMain
-    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/proxima_ggx.slang")
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/proxima_ggx.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/ray_tracing.slang")
 arsenal_add_slang_shader(arsenal_shader_forward_fragment
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/forward.slang" fragment fragmentMain
-    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/proxima_ggx.slang")
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/proxima_ggx.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/ray_tracing.slang")
 arsenal_add_slang_shader(arsenal_shader_exposure_histogram
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/exposure_histogram.slang" compute main)
 arsenal_add_slang_shader(arsenal_shader_exposure_reduce
@@ -169,7 +276,20 @@ if(TARGET arsenal_shader_smoke
    AND TARGET arsenal_shader_reflection_trace
    AND TARGET arsenal_shader_reflection_temporal
    AND TARGET arsenal_shader_reflection_filter
-   AND TARGET arsenal_shader_reflection_composite)
+   AND TARGET arsenal_shader_reflection_composite
+   AND TARGET arsenal_shader_gi_insert_pixels
+   AND TARGET arsenal_shader_gi_assign
+   AND TARGET arsenal_shader_gi_count_pixels
+   AND TARGET arsenal_shader_gi_insert_parents
+   AND TARGET arsenal_shader_gi_link
+   AND TARGET arsenal_shader_gi_offsets
+   AND TARGET arsenal_shader_gi_trace
+   AND TARGET arsenal_shader_gi_merge
+   AND TARGET arsenal_shader_gi_composite
+   AND TARGET arsenal_shader_sun_shadow
+   AND TARGET arsenal_shader_sun_shadow_resolve
+   AND TARGET arsenal_shader_overlay_mesh
+   AND TARGET arsenal_shader_overlay_fragment)
     add_dependencies(arsenal
         arsenal_shader_smoke
         arsenal_shader_visibility_mesh
@@ -193,6 +313,21 @@ if(TARGET arsenal_shader_smoke
         arsenal_shader_reflection_temporal
         arsenal_shader_reflection_filter
         arsenal_shader_reflection_composite)
+    add_dependencies(arsenal
+        arsenal_shader_gi_insert_pixels
+        arsenal_shader_gi_assign
+        arsenal_shader_gi_count_pixels
+        arsenal_shader_gi_insert_parents
+        arsenal_shader_gi_link
+        arsenal_shader_gi_offsets
+        arsenal_shader_gi_trace
+        arsenal_shader_gi_merge
+        arsenal_shader_gi_composite)
+    add_dependencies(arsenal
+        arsenal_shader_sun_shadow
+        arsenal_shader_sun_shadow_resolve
+        arsenal_shader_overlay_mesh
+        arsenal_shader_overlay_fragment)
 endif()
 
 if(ARSENAL_BUILD_TESTS)

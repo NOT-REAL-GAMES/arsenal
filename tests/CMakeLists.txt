@@ -8,12 +8,15 @@ add_executable(arsenal_tests
     gltf_cooker_test.cpp
     handles_test.cpp
     image_decode_test.cpp
+    overlay_ui_test.cpp
     platform_cli_test.cpp
+    radiance_cascades_test.cpp
     render_graph_test.cpp)
 target_sources(arsenal_tests PRIVATE ../src/platform/cli.cpp)
 target_include_directories(arsenal_tests PRIVATE ../src)
 target_link_libraries(arsenal_tests
-    PRIVATE arsenal::core arsenal::cooker arsenal_image_decode Catch2::Catch2WithMain)
+    PRIVATE arsenal::core arsenal::cooker arsenal::ui arsenal_image_decode Catch2::Catch2WithMain)
+target_compile_definitions(arsenal_tests PRIVATE ARSENAL_TEST_FONT="${ARSENAL_OVERLAY_FONT}")
 arsenal_set_project_warnings(arsenal_tests)
 
 include(Catch)

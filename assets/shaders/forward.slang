@@ -1,4 +1,5 @@
 #include "proxima_ggx.slang"
+#include "ray_tracing.slang"
 
 static const uint kInvalidIndex = 0xffffffffu;
 static const float kPi = 3.14159265358979323846;
@@ -376,18 +377,13 @@ float4 fragmentMain(Vertex input, float3 barycentrics : SV_Barycentrics,
         float2 maximumUv = 1.0 - minimumUv;
         refractedUv = clamp(refractedUv, minimumUv, maximumUv);
 
-        // The opaque copy has one mip, so approximate rough transmission with
-        // a compact three-tap footprint perpendicular to the refraction offset.
-        float2 refractionOffset = refractedUv - screenUv;
-        float2 blurDirection = length(refractionOffset) > 1.0e-5
-                                   ? normalize(float2(-refractionOffset.y, refractionOffset.x))
-                                   : float2(1.0, 0.0);
-        float2 blurOffset = blurDirection * pixelSize * (4.0 * roughness * roughness);
-        float2 positiveUv = clamp(refractedUv + blurOffset, minimumUv, maximumUv);
-        float2 negativeUv = clamp(refractedUv - blurOffset, minimumUv, maximumUv);
-        float3 transmitted = opaque.SampleLevel(sampler, refractedUv, 0.0).rgb * 0.5 +
-                             opaque.SampleLevel(sampler, positiveUv, 0.0).rgb * 0.25 +
-                             opaque.SampleLevel(sampler, negativeUv, 0.0).rgb * 0.25;
+        // The opaque copy is box-filtered down a mip chain. Refraction reads the configured
+        // resolution (full to an eighth) and rough transmission blurs further down the chain:
+        // alpha^2 grows the footprint by up to 2^4 for fully rough glass.
+        FrameConstants frame = loadFrameConstants(pushData.frameConstantsDescriptorIndex);
+        float refractionLod = min(frame.refractionParameters.x + log2(1.0 + 15.0 * roughness * roughness),
+                                  frame.refractionParameters.y);
+        float3 transmitted = opaque.SampleLevel(sampler, refractedUv, refractionLod).rgb;
         float attenuationDistance = asfloat(scene.Load<uint>(materialAddress + 76u));
         if (attenuationDistance > 0.0)
         {

@@ -41,3 +41,46 @@ TEST_CASE("renderer CLI rejects invalid environment controls", "[cli]") {
                                                     const_cast<char**>(arguments))
                     .has_value());
 }
+
+TEST_CASE("renderer CLI toggles split radiance cascades", "[cli]") {
+    const char* defaults[] = {"arsenal"};
+    auto enabled = arsenal::platform::parseCommandLine(1, const_cast<char**>(defaults));
+    REQUIRE(enabled.has_value());
+    CHECK(enabled->globalIllumination);
+
+    const char* arguments[] = {"arsenal", "--no-gi"};
+    auto disabled = arsenal::platform::parseCommandLine(static_cast<int>(std::size(arguments)),
+                                                        const_cast<char**>(arguments));
+    REQUIRE(disabled.has_value());
+    CHECK_FALSE(disabled->globalIllumination);
+}
+
+TEST_CASE("renderer CLI sets per-effect resolution scales", "[cli]") {
+    const char* defaults[] = {"arsenal"};
+    auto parsed = arsenal::platform::parseCommandLine(1, const_cast<char**>(defaults));
+    REQUIRE(parsed.has_value());
+    CHECK(parsed->scales == arsenal::RenderScaleConfig{});
+
+    const char* arguments[] = {"arsenal",        "--reflection-scale", "0.5",  "--gi-scale", "0.25",
+                               "--shadow-scale", "0.75",               "--refraction-scale", "0.125"};
+    auto scaled = arsenal::platform::parseCommandLine(static_cast<int>(std::size(arguments)),
+                                                      const_cast<char**>(arguments));
+    REQUIRE(scaled.has_value());
+    CHECK(scaled->scales.reflections == 0.5F);
+    CHECK(scaled->scales.globalIllumination == 0.25F);
+    CHECK(scaled->scales.shadows == 0.75F);
+    CHECK(scaled->scales.refraction == 0.125F);
+
+    const char* menu[] = {"arsenal", "--settings"};
+    auto withMenu = arsenal::platform::parseCommandLine(static_cast<int>(std::size(menu)), const_cast<char**>(menu));
+    REQUIRE(withMenu.has_value());
+    CHECK(withMenu->settingsMenu);
+    CHECK_FALSE(parsed->settingsMenu);
+
+    for (const char* value : {"0.1", "1.5", "0", "half"}) {
+        const char* invalid[] = {"arsenal", "--gi-scale", value};
+        CHECK_FALSE(arsenal::platform::parseCommandLine(static_cast<int>(std::size(invalid)),
+                                                        const_cast<char**>(invalid))
+                        .has_value());
+    }
+}

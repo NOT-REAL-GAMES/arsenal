@@ -20,6 +20,10 @@ struct CommandLineOptions {
     float environmentRotationRadians{};
     float exposureBiasEv{};
     bool validation{};
+    bool globalIllumination{true};
+    RenderScaleConfig scales;
+    bool settingsMenu{};
+    std::optional<CameraPose> camera;
     bool headless{};
     bool help{};
     std::uint32_t frames{};
