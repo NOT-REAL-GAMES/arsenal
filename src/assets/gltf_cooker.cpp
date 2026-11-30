@@ -1211,9 +1211,10 @@ buildTextureChunk(const fastgltf::Asset& asset, std::uint32_t requestedWorkerCou
         variant.firstMip = static_cast<std::uint32_t>(mips.size());
         variant.mipCount = static_cast<std::uint32_t>(cooked->mips.size());
         for (GpuTextureMipPayload& sourceMip : cooked->mips) {
-            if (sourceMip.bytes.size() > kMaximumCachePageBytes ||
-                sourceMip.bytes.size() > std::numeric_limits<std::uint32_t>::max()) {
-                return std::unexpected("block-compressed texture mip exceeds the cache page limit");
+            // Mips over kMaximumCachePageBytes (BC7 above 2048 x 2048) are split into
+            // consecutive pages by write() and reassembled by asset id when loaded.
+            if (sourceMip.bytes.size() > std::numeric_limits<std::uint32_t>::max()) {
+                return std::unexpected("block-compressed texture mip exceeds 4 GiB");
             }
             const bool critical = std::max(sourceMip.width, sourceMip.height) <= 128U;
             CookedTextureMip mip;

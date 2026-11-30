@@ -6312,9 +6312,26 @@ VulkanContext::uploadSceneTextureDetails(SceneBinding binding, const PreparedTex
     };
 
     if (uploadBudgetBytes != 0) {
+        // The batch's first mip may exceed the budget on its own (a 64 MiB 8K BC7 mip against
+        // gameplay's 8 MiB), so the reservation must cover it; every later mip obeys the budget.
+        VkDeviceSize firstMipBytes{};
+        for (std::size_t variantIndex = 0; variantIndex < variants.size(); ++variantIndex) {
+            const GpuTexture& texture = streamedScene->textures[variantIndex];
+            const assets::CookedTextureVariant& variant = variants[variantIndex];
+            if (texture.residentBaseMip == 0 || variant.firstMip > cookedMips.size() ||
+                texture.residentBaseMip > cookedMips.size() - variant.firstMip) {
+                continue;
+            }
+            const assets::CookedTextureMip& mip = cookedMips[variant.firstMip + texture.residentBaseMip - 1U];
+            if (details.texturePages.contains(mip.assetId)) {
+                firstMipBytes = mip.bytes;
+                break;
+            }
+        }
         constexpr VkDeviceSize kBatchDescriptorHeadroom = 1U * 1024U * 1024U;
-        const VkDeviceSize required =
-            std::min<VkDeviceSize>(uploadStagingCapacity_, uploadBudgetBytes + kBatchDescriptorHeadroom);
+        const VkDeviceSize required = std::min<VkDeviceSize>(
+            uploadStagingCapacity_,
+            std::max<VkDeviceSize>(uploadBudgetBytes, firstMipBytes) + kBatchDescriptorHeadroom);
         auto capacityCheck = reserveUploadStaging(required, 1);
         if (!capacityCheck) {
             return std::unexpected(capacityCheck.error());
@@ -6420,8 +6437,19 @@ VulkanContext::uploadSceneTextureDetails(SceneBinding binding, const PreparedTex
         }
         const VkDeviceSize descriptorOffset = alignUp(textureBytes, imageDescriptorAlignment_);
         const VkDeviceSize uploadSize = descriptorOffset + imageDescriptorSize_;
-        auto reservation =
-            reserveUploadStaging(uploadSize, std::max<VkDeviceSize>(16, imageDescriptorAlignment_));
+        // Wrapping the ring here would reset the command pool this batch is recording into, so
+        // leave the texture for the next batch instead.
+        const VkDeviceSize stagingAlignment = std::max<VkDeviceSize>(16, imageDescriptorAlignment_);
+        const VkDeviceSize nextOffset = alignUp(uploadStagingHead_, stagingAlignment);
+        if (nextOffset > uploadStagingCapacity_ || uploadSize > uploadStagingCapacity_ - nextOffset) {
+            if (!pendingUpdates.empty()) {
+                break;
+            }
+            cleanupPendingViews();
+            return std::unexpected(RendererError{RendererErrorCode::AssetFailure,
+                                                 "texture detail upload exceeds the staging ring"});
+        }
+        auto reservation = reserveUploadStaging(uploadSize, stagingAlignment);
         if (!reservation) {
             cleanupPendingViews();
             return std::unexpected(reservation.error());
@@ -6529,7 +6557,10 @@ VulkanContext::uploadSceneTextureDetails(SceneBinding binding, const PreparedTex
         pendingUpdates.push_back({&texture, texture.view, detailView, newBaseMip});
         for (const TextureUploadMip& mip : mips) {
             uploadResult.bytes += mip.bytes.size();
-            uploadResult.pages += 1;
+            // assets::write() splits a mip larger than a cache page into whole pages.
+            uploadResult.pages +=
+                std::max<std::uint64_t>(1U, (mip.bytes.size() + assets::kMaximumCachePageBytes - 1U) /
+                                                assets::kMaximumCachePageBytes);
         }
         if (uploadBudgetBytes != 0 && uploadResult.bytes >= uploadBudgetBytes) {
             break;
