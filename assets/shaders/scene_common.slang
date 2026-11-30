@@ -260,6 +260,21 @@ float sampleShadowAlpha(ByteAddressBuffer scene, uint instanceIndex, uint triang
     return alpha - asfloat(scene.Load<uint>(materialAddress + 48u));
 }
 
+// TLAS instance masks (vulkan_context.cpp): opaque instances, and alpha-masked ones such as
+// foliage cards, which GI rays include as opaque only for a fraction of rays.
+static const uint kRayMaskOpaque = 0x01u;
+static const uint kRayMaskAlphaMasked = 0x02u;
+// The share of an alpha-masked card's area taken to be solid, for rays that skip the alpha test.
+static const float kAlphaMaskedCoverage = 0.75;
+
+// Mask for a ray that treats alpha-masked instances as solid with probability
+// kAlphaMaskedCoverage, given a uniform random number u: across rays and frames this averages
+// to their partial occlusion without running the alpha test.
+uint stochasticAlphaMask(float u)
+{
+    return kRayMaskOpaque | (u < kAlphaMaskedCoverage ? kRayMaskAlphaMasked : 0u);
+}
+
 // Traces an any-hit visibility ray. Alpha-masked candidates are resolved against the
 // material's base-color alpha; everything else in the TLAS is opaque.
 bool traceVisibility(ByteAddressBuffer scene, RaytracingAccelerationStructure tlas, float3 origin,
@@ -280,6 +295,26 @@ bool traceVisibility(ByteAddressBuffer scene, RaytracingAccelerationStructure tl
                               query.CandidateTriangleBarycentrics()) >= 0.0)
             query.CommitNonOpaqueTriangleHit();
     }
+    return query.CommittedStatus() == COMMITTED_NOTHING;
+}
+
+// A visibility ray with no alpha tests: alpha-masked instances block it when u falls under
+// their coverage (stochasticAlphaMask). For rays whose result is averaged, such as GI.
+bool traceVisibilityStochastic(RaytracingAccelerationStructure tlas, float3 origin, float3 direction, float tMin,
+                               float tMax, float u)
+{
+    RayDesc ray;
+    ray.Origin = origin;
+    ray.Direction = direction;
+    ray.TMin = tMin;
+    ray.TMax = tMax;
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES |
+             RAY_FLAG_FORCE_OPAQUE> query;
+    query.TraceRayInline(tlas,
+                         RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES |
+                             RAY_FLAG_FORCE_OPAQUE,
+                         stochasticAlphaMask(u), ray);
+    query.Proceed();
     return query.CommittedStatus() == COMMITTED_NOTHING;
 }
 

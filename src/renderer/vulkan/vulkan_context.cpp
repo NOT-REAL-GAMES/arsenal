@@ -63,6 +63,16 @@ constexpr std::uint32_t kDrawListCapacity = kRasterListCapacity;
 constexpr std::uint32_t kDrawBatchCapacity = 1U << 23U;
 // Impostor quads the draw list holds (impostor.slang, 32 per mesh-shader group).
 constexpr std::uint32_t kImpostorCapacity = 1U << 22U;
+// Occlusion culling covers scenes up to this many instances and outputs up to this many pixels
+// on a side; the HZB starts at half that.
+constexpr std::uint32_t kOcclusionInstanceCapacity = 1U << 24U;
+constexpr std::uint32_t kOcclusionBitWords = kOcclusionInstanceCapacity / 32U;
+constexpr std::uint32_t kOcclusionMaximumExtent = 4096U;
+// TLAS instance masks: alpha-masked instances (foliage cards) are kept apart so GI rays can
+// treat them as opaque with a per-ray probability instead of running the alpha test
+// (gi_trace.slang). Must match kRayMaskOpaque / kRayMaskAlphaMasked in scene_common.slang.
+constexpr std::uint8_t kRayMaskOpaque = 0x01U;
+constexpr std::uint8_t kRayMaskAlphaMasked = 0x02U;
 constexpr std::uint32_t kDrawListHeaderWords = 16U;
 constexpr std::uint32_t kVisibilityTaskGroups = kDrawListCapacity >> 22U;
 constexpr std::uint32_t kOpaqueCopyMipLevels = 7;
@@ -1539,6 +1549,16 @@ VulkanContext::createSmokeShader(const RendererCapabilities& capabilities) {
         !result) {
         return result;
     }
+    if (auto result = createShader("instance_occlusion.compute.spv", "main", VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                   kHeapShader, instanceOcclusionShader_);
+        !result) {
+        return result;
+    }
+    if (auto result = createShader("hzb_build.compute.spv", "main", VK_SHADER_STAGE_COMPUTE_BIT, 0, kHeapShader,
+                                   hzbBuildShader_);
+        !result) {
+        return result;
+    }
     if (auto result = createShader("draw_expand.compute.spv", "main", VK_SHADER_STAGE_COMPUTE_BIT, 0,
                                    kHeapShader, drawExpandShader_);
         !result) {
@@ -2698,6 +2718,38 @@ std::expected<void, RendererError> VulkanContext::createRasterResources() {
         drawStats_.size = statsInfo.size;
         drawStats_.mapped = statsMapping.pMappedData;
         std::memset(drawStats_.mapped, 0, static_cast<std::size_t>(statsInfo.size));
+
+        std::uint64_t hzbTexels{};
+        for (std::uint32_t width = kOcclusionMaximumExtent, height = kOcclusionMaximumExtent;
+             width > 1U || height > 1U;) {
+            width = (width + 1U) / 2U;
+            height = (height + 1U) / 2U;
+            hzbTexels += static_cast<std::uint64_t>(width) * height;
+        }
+        const VkDeviceSize occlusionSize = (kOcclusionBitWords + hzbTexels) * sizeof(std::uint32_t);
+        VkBufferCreateInfo occlusionInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        occlusionInfo.size = occlusionSize;
+        occlusionInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                              VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        occlusionInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VmaAllocationCreateInfo occlusionAllocation{};
+        occlusionAllocation.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+        if (const VkResult result = vmaCreateBuffer(allocator_, &occlusionInfo, &occlusionAllocation,
+                                                    &occlusion_.buffer, &occlusion_.allocation, nullptr);
+            result != VK_SUCCESS) {
+            return std::unexpected(RendererError{RendererErrorCode::RuntimeFailure,
+                                                 resultMessage("occlusion culling buffer", result)});
+        }
+        occlusion_.size = occlusionSize;
+        occlusionSceneIndex_ = 0;
+        nameObject(device_, VK_OBJECT_TYPE_BUFFER, occlusion_.buffer, "Occlusion bits and HZB");
+        auto occlusionDescriptor =
+            uploadBufferDescriptor(occlusion_.buffer, occlusionSize, "Upload occlusion buffer descriptor");
+        if (!occlusionDescriptor) {
+            return std::unexpected(std::move(occlusionDescriptor.error()));
+        }
+        occlusion_.descriptor = occlusionDescriptor->first;
+        occlusion_.descriptorIndex = occlusionDescriptor->second;
     }
     if (config_.raster.mode == RasterMode::Mesh) {
         return {};
@@ -2753,7 +2805,7 @@ std::expected<void, RendererError> VulkanContext::createRasterResources() {
 }
 
 void VulkanContext::destroyRasterResources() {
-    for (GiBuffer* target : {&rasterVisibility_, &rasterDrawLists_, &drawList_, &drawStats_}) {
+    for (GiBuffer* target : {&rasterVisibility_, &rasterDrawLists_, &drawList_, &drawStats_, &occlusion_}) {
         if (target->descriptor.size != 0 && resourceArena_) {
             [[maybe_unused]] const bool retired = resourceArena_->retire(target->descriptor, 0);
         }
@@ -3120,7 +3172,7 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
             vmaInvalidateAllocation(allocator_, drawStats_.allocation, 0, VK_WHOLE_SIZE) == VK_SUCCESS) {
             const auto* header =
                 static_cast<const std::uint32_t*>(drawStats_.mapped) + currentFrame_ * kDrawListHeaderWords;
-            drawListStats_ = {header[8], header[0], header[3], header[9]};
+            drawListStats_ = {header[8], header[0] + header[15], header[3] + header[14], header[9]};
         }
         recordInterval(visibilitySamples_, 0, 1);
         recordInterval(pbrShadowSamples_, 1, 2);
@@ -3421,6 +3473,12 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
     // The compute rasterizer runs for compute and hybrid modes once a scene is resident.
     const bool computeRaster = config_.raster.mode != RasterMode::Mesh && scene.descriptorIndex != 0 &&
                                rasterVisibility_.buffer != VK_NULL_HANDLE;
+    // Two-pass occlusion culling: the mesh-shader rasterizer only, within the buffer's limits.
+    const bool occlusionCulling = config_.raster.occlusionCulling && !computeRaster &&
+                                  scene.descriptorIndex != 0 && occlusion_.buffer != VK_NULL_HANDLE &&
+                                  scene.instanceCount <= kOcclusionInstanceCapacity &&
+                                  swapchainExtent_.width <= kOcclusionMaximumExtent &&
+                                  swapchainExtent_.height <= kOcclusionMaximumExtent;
     {
         FrameConstants constants{};
         constants.tlasAddress = scene.tlasAddress;
@@ -3476,8 +3534,9 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
                                     std::bit_cast<std::uint32_t>(config_.raster.lodErrorPixels)};
         constants.drawParameters2 = {scene.instanceCount, std::bit_cast<std::uint32_t>(config_.raster.cullPixels),
                                      std::bit_cast<std::uint32_t>(config_.raster.impostorPixels), kImpostorCapacity};
-        constants.rasterParameters2 = {std::bit_cast<std::uint32_t>(config_.raster.trianglePixels), 0U, 0U,
-                                       0U};
+        constants.rasterParameters2 = {std::bit_cast<std::uint32_t>(config_.raster.trianglePixels),
+                                       occlusionCulling ? occlusion_.descriptorIndex : 0U,
+                                       targets.depth.sampledDescriptorIndex, kOcclusionBitWords};
         constants.rasterParameters = {computeRaster ? static_cast<std::uint32_t>(config_.raster.mode) : 0U,
                                       std::bit_cast<std::uint32_t>(config_.raster.clusterPixels),
                                       rasterVisibility_.descriptorIndex, rasterDrawLists_.descriptorIndex};
@@ -3633,11 +3692,36 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
         // Last frame's readers are done before the header is reset.
         barrier(kDrawReaders, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
                 VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        // Words 14 and 15 hold the occlusion pass's first-pass draws and batches for the statistics.
         constexpr std::array<std::uint32_t, kDrawListHeaderWords> kHeader{0U, 1U, 1U, 0U, 0U, 1U, 1U, 0U,
-                                                                          0U, 0U, 0U, 1U, 1U, 0U};
+                                                                          0U, 0U, 0U, 1U, 1U, 0U, 0U, 0U};
         vkCmdUpdateBuffer(frame.commandBuffer, drawList_.buffer, 0, sizeof(kHeader), kHeader.data());
         barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, kReadWrite);
+        if (occlusionCulling && occlusionSceneIndex_ != scene.descriptorIndex) {
+            // New scene: no instance was visible last frame, so the first frame tests them all.
+            VkBufferMemoryBarrier2 clear{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
+            clear.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            clear.srcAccessMask = kReadWrite;
+            clear.dstStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
+            clear.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            clear.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            clear.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            clear.buffer = occlusion_.buffer;
+            clear.offset = 0;
+            clear.size = kOcclusionBitWords * sizeof(std::uint32_t);
+            VkDependencyInfo clearDependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            clearDependency.bufferMemoryBarrierCount = 1;
+            clearDependency.pBufferMemoryBarriers = &clear;
+            vkCmdPipelineBarrier2(frame.commandBuffer, &clearDependency);
+            vkCmdFillBuffer(frame.commandBuffer, occlusion_.buffer, 0, clear.size, 0);
+            clear.srcStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
+            clear.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            clear.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            clear.dstAccessMask = kReadWrite;
+            vkCmdPipelineBarrier2(frame.commandBuffer, &clearDependency);
+            occlusionSceneIndex_ = scene.descriptorIndex;
+        }
         constexpr VkShaderStageFlagBits kComputeStage = VK_SHADER_STAGE_COMPUTE_BIT;
         vkCmdBindShadersEXT(frame.commandBuffer, 1, &kComputeStage, &instanceCullShader_);
         vkCmdDispatch(frame.commandBuffer, std::max((scene.instanceCount + 63U) / 64U, 1U), 1, 1);
@@ -3653,7 +3737,7 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
         barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, kReadWrite, kDrawReaders,
                 VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
                     VK_ACCESS_2_TRANSFER_READ_BIT);
-        if (drawStats_.buffer != VK_NULL_HANDLE) {
+        if (drawStats_.buffer != VK_NULL_HANDLE && !occlusionCulling) {
             // Read back when this frame slot's timestamps are (benchmark statistics).
             const VkBufferCopy copy{0, currentFrame_ * kDrawListHeaderWords * sizeof(std::uint32_t),
                                     kDrawListHeaderWords * sizeof(std::uint32_t)};
@@ -3849,6 +3933,142 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
                                       4U * sizeof(std::uint32_t), 1, 3U * sizeof(std::uint32_t));
     }
     vkCmdEndRendering(frame.commandBuffer);
+    if (occlusionCulling && buildDrawList) {
+        // Second pass (instance_cull.slang occlusionMain): build a min-depth pyramid from what the
+        // instances visible last frame drew, test every other candidate against it, and draw the
+        // ones it does not hide on top of the first pass.
+        beginLabel(frame.commandBuffer, "HZB occlusion pass", {0.30F, 0.65F, 0.95F, 1.0F});
+        constexpr VkAccessFlags2 kReadWrite =
+            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        constexpr VkShaderStageFlagBits kComputeStage = VK_SHADER_STAGE_COMPUTE_BIT;
+        const auto bufferBarrier = [&](VkBuffer buffer, VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess,
+                                       VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess) {
+            VkBufferMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
+            barrier.srcStageMask = srcStage;
+            barrier.srcAccessMask = srcAccess;
+            barrier.dstStageMask = dstStage;
+            barrier.dstAccessMask = dstAccess;
+            barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            barrier.buffer = buffer;
+            barrier.offset = 0;
+            barrier.size = VK_WHOLE_SIZE;
+            VkDependencyInfo bufferDependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            bufferDependency.bufferMemoryBarrierCount = 1;
+            bufferDependency.pBufferMemoryBarriers = &barrier;
+            vkCmdPipelineBarrier2(frame.commandBuffer, &bufferDependency);
+        };
+        const auto depthBarrier = [&](bool toSampled) {
+            VkImageMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+            constexpr VkPipelineStageFlags2 kDepthStages =
+                VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+            constexpr VkAccessFlags2 kDepthAccess = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            barrier.srcStageMask = toSampled ? kDepthStages : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            barrier.srcAccessMask = toSampled ? VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT : VK_ACCESS_2_NONE;
+            barrier.dstStageMask = toSampled ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT : kDepthStages;
+            barrier.dstAccessMask = toSampled ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT : kDepthAccess;
+            barrier.oldLayout =
+                toSampled ? VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            barrier.newLayout =
+                toSampled ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
+            barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            barrier.image = targets.depth.image;
+            barrier.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+            VkDependencyInfo imageDependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            imageDependency.imageMemoryBarrierCount = 1;
+            imageDependency.pImageMemoryBarriers = &barrier;
+            vkCmdPipelineBarrier2(frame.commandBuffer, &imageDependency);
+        };
+
+        depthBarrier(true);
+        // Earlier frames' occlusion tests are done reading the pyramid before it is rebuilt.
+        bufferBarrier(occlusion_.buffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, kReadWrite,
+                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, kReadWrite);
+        vkCmdBindShadersEXT(frame.commandBuffer, 1, &kComputeStage, &hzbBuildShader_);
+        auto levelPush = pushData;
+        VkPushDataInfoEXT levelPushInfo{VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT};
+        levelPushInfo.offset = 0;
+        levelPushInfo.data = {&levelPush, sizeof(levelPush)};
+        std::uint32_t levelWidth = swapchainExtent_.width;
+        std::uint32_t levelHeight = swapchainExtent_.height;
+        for (std::uint32_t level = 0; levelWidth > 1U || levelHeight > 1U; ++level) {
+            levelWidth = (levelWidth + 1U) / 2U;
+            levelHeight = (levelHeight + 1U) / 2U;
+            levelPush.meshletCount = level;
+            vkCmdPushDataEXT(frame.commandBuffer, &levelPushInfo);
+            vkCmdDispatch(frame.commandBuffer, (levelWidth + 7U) / 8U, (levelHeight + 7U) / 8U, 1);
+            bufferBarrier(occlusion_.buffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, kReadWrite,
+                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, kReadWrite);
+        }
+        vkCmdPushDataEXT(frame.commandBuffer, &pushInfo);
+        depthBarrier(false);
+
+        // Keep the first pass's batches and draws for the statistics, then reset the lists the
+        // second pass appends to. The visible-instance count (word 8) carries on.
+        constexpr VkPipelineStageFlags2 kDrawReaders =
+            VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT |
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+        bufferBarrier(drawList_.buffer, kDrawReaders,
+                      VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+                      VK_PIPELINE_STAGE_2_COPY_BIT,
+                      VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        const std::array<VkBufferCopy, 2> keep{
+            VkBufferCopy{0U, 15U * sizeof(std::uint32_t), sizeof(std::uint32_t)},
+            VkBufferCopy{3U * sizeof(std::uint32_t), 14U * sizeof(std::uint32_t), sizeof(std::uint32_t)}};
+        vkCmdCopyBuffer(frame.commandBuffer, drawList_.buffer, drawList_.buffer,
+                        static_cast<std::uint32_t>(keep.size()), keep.data());
+        bufferBarrier(drawList_.buffer, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                      VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        constexpr std::array<std::uint32_t, 8> kListReset{0U, 1U, 1U, 0U, 0U, 1U, 1U, 0U};
+        constexpr std::array<std::uint32_t, 5> kImpostorReset{0U, 0U, 1U, 1U, 0U};
+        vkCmdUpdateBuffer(frame.commandBuffer, drawList_.buffer, 0, sizeof(kListReset), kListReset.data());
+        vkCmdUpdateBuffer(frame.commandBuffer, drawList_.buffer, 9U * sizeof(std::uint32_t),
+                          sizeof(kImpostorReset), kImpostorReset.data());
+        bufferBarrier(drawList_.buffer, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, kReadWrite);
+
+        vkCmdBindShadersEXT(frame.commandBuffer, 1, &kComputeStage, &instanceOcclusionShader_);
+        vkCmdDispatch(frame.commandBuffer, std::max((scene.instanceCount + 63U) / 64U, 1U), 1, 1);
+        bufferBarrier(drawList_.buffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, kReadWrite,
+                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+                      kReadWrite | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
+        vkCmdBindShadersEXT(frame.commandBuffer, 1, &kComputeStage, &drawExpandShader_);
+        vkCmdDispatchIndirect(frame.commandBuffer, drawList_.buffer, 0);
+        bufferBarrier(drawList_.buffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, kReadWrite,
+                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, kReadWrite);
+        vkCmdBindShadersEXT(frame.commandBuffer, 1, &kComputeStage, &drawFinalizeShader_);
+        vkCmdDispatch(frame.commandBuffer, 1, 1, 1);
+        bufferBarrier(drawList_.buffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, kReadWrite,
+                      kDrawReaders | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT,
+                      VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+                          VK_ACCESS_2_TRANSFER_READ_BIT);
+        if (drawStats_.buffer != VK_NULL_HANDLE) {
+            const VkBufferCopy copy{0, currentFrame_ * kDrawListHeaderWords * sizeof(std::uint32_t),
+                                    kDrawListHeaderWords * sizeof(std::uint32_t)};
+            vkCmdCopyBuffer(frame.commandBuffer, drawList_.buffer, drawStats_.buffer, 1, &copy);
+        }
+
+        for (VkRenderingAttachmentInfo& attachment : colorAttachments) {
+            attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        }
+        depthAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        vkCmdBeginRendering(frame.commandBuffer, &renderingInfo);
+        vkCmdBindShadersEXT(frame.commandBuffer, static_cast<std::uint32_t>(kGraphicsStages.size()),
+                            kGraphicsStages.data(), graphicsShaders.data());
+        vkCmdDrawMeshTasksEXT(frame.commandBuffer, kVisibilityTaskGroups, 1, 1);
+        if (scene.impostorCount != 0U) {
+            const std::array<VkShaderEXT, 4> impostorShaders{VK_NULL_HANDLE, VK_NULL_HANDLE, impostorMeshShader_,
+                                                             impostorFragmentShader_};
+            vkCmdBindShadersEXT(frame.commandBuffer, static_cast<std::uint32_t>(kGraphicsStages.size()),
+                                kGraphicsStages.data(), impostorShaders.data());
+            vkCmdDrawMeshTasksIndirectEXT(frame.commandBuffer, drawList_.buffer, 10U * sizeof(std::uint32_t), 1,
+                                          3U * sizeof(std::uint32_t));
+        }
+        vkCmdEndRendering(frame.commandBuffer);
+        endLabel(frame.commandBuffer);
+    }
     endLabel(frame.commandBuffer);
     vkCmdWriteTimestamp2(frame.commandBuffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, timestampQueryPool_,
                          firstTimestampQuery + 1);
@@ -7216,6 +7436,7 @@ std::expected<void, RendererError> VulkanContext::buildSceneAccelerationStructur
                         meshBytes.data() + header.primitiveOffset +
                             static_cast<std::uint64_t>(instance.primitiveIndex) * sizeof(primitive),
                         sizeof(primitive));
+            bool alphaMasked = false;
             if (primitive.materialIndex < header.materialCount) {
                 assets::CookedMaterial material;
                 std::memcpy(&material,
@@ -7227,6 +7448,7 @@ std::expected<void, RendererError> VulkanContext::buildSceneAccelerationStructur
                     material.optical[2] > 0.0F) {
                     continue;
                 }
+                alphaMasked = (flags & static_cast<std::uint32_t>(assets::CookedMaterialFlags::AlphaMask)) != 0;
             }
             VkAccelerationStructureInstanceKHR rtInstance{};
             for (std::size_t column = 0; column < 4; ++column) {
@@ -7235,7 +7457,7 @@ std::expected<void, RendererError> VulkanContext::buildSceneAccelerationStructur
                 rtInstance.transform.matrix[2][column] = instance.worldRow2[column];
             }
             rtInstance.instanceCustomIndex = static_cast<std::uint32_t>(instanceIndex) & 0x00ffffffU;
-            rtInstance.mask = 0xff;
+            rtInstance.mask = alphaMasked ? kRayMaskAlphaMasked : kRayMaskOpaque;
             rtInstance.instanceShaderBindingTableRecordOffset = 0;
             rtInstance.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
             VkAccelerationStructureDeviceAddressInfoKHR asAddressInfo{
@@ -7937,7 +8159,8 @@ void VulkanContext::shutdown() {
             rasterResolveMeshShader_ = VK_NULL_HANDLE;
         }
         for (VkShaderEXT* shader : {&instanceCullShader_, &drawExpandShader_, &drawFinalizeShader_,
-                                    &impostorMeshShader_, &impostorFragmentShader_}) {
+                                    &impostorMeshShader_, &impostorFragmentShader_, &instanceOcclusionShader_,
+                                    &hzbBuildShader_}) {
             if (*shader != VK_NULL_HANDLE) {
                 vkDestroyShaderEXT(device_, *shader, nullptr);
                 *shader = VK_NULL_HANDLE;

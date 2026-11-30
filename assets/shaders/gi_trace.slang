@@ -28,6 +28,9 @@ void giDeposit(GiConstants gi, uint cascade, uint slot, uint direction, float3 r
     InterlockedAdd(accumulators[index].w, 1u);
 }
 
+// GI rays run the exact alpha test only this far (world units); see main.
+static const float kGiAlphaTestedDistance = 1.5;
+
 void giSplitRay(GiConstants gi, FrameConstants frame, int lod, float3 origin, float3 direction, float hitDistance,
                 float3 radiance)
 {
@@ -77,27 +80,68 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     ray.TMax = 1.0e6;
 
     ByteAddressBuffer scene = ResourceDescriptorHeap[pushData.sceneDescriptorIndex];
-    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
-    query.TraceRayInline(frameTlas(frame), RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xff, ray);
-    while (query.Proceed())
+    // Alpha tests on foliage cards were most of this pass's cost. They run only over the first
+    // stretch of the ray, where a canopy shades itself; past it each ray takes the cards as solid
+    // or as absent (stochasticAlphaMask) and the probe history averages the two.
+    uint maskSeed = (uint(pixel.x) * 1973u + uint(pixel.y) * 9277u + frame.giRaySelection * 26699u) | 1u;
+    maskSeed ^= maskSeed >> 16u;
+    maskSeed *= 0x7feb352du;
+    maskSeed ^= maskSeed >> 15u;
+    maskSeed *= 0x846ca68bu;
+    maskSeed ^= maskSeed >> 16u;
+    bool hit = false;
+    float hitT = 0.0;
+    uint hitInstance = 0u;
+    uint hitPrimitive = 0u;
+    float2 hitBarycentrics = float2(0.0);
+    RayDesc nearRay = ray;
+    nearRay.TMax = min(ray.TMax, kGiAlphaTestedDistance);
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> nearQuery;
+    nearQuery.TraceRayInline(frameTlas(frame), RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xff, nearRay);
+    while (nearQuery.Proceed())
     {
-        if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
-            sampleShadowAlpha(scene, query.CandidateInstanceID(), query.CandidatePrimitiveIndex(),
-                              query.CandidateTriangleBarycentrics()) >= 0.0)
-            query.CommitNonOpaqueTriangleHit();
+        if (nearQuery.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
+            sampleShadowAlpha(scene, nearQuery.CandidateInstanceID(), nearQuery.CandidatePrimitiveIndex(),
+                              nearQuery.CandidateTriangleBarycentrics()) >= 0.0)
+            nearQuery.CommitNonOpaqueTriangleHit();
+    }
+    if (nearQuery.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+    {
+        hit = true;
+        hitT = nearQuery.CommittedRayT();
+        hitInstance = nearQuery.CommittedInstanceID();
+        hitPrimitive = nearQuery.CommittedPrimitiveIndex();
+        hitBarycentrics = nearQuery.CommittedTriangleBarycentrics();
+    }
+    else if (ray.TMax > nearRay.TMax)
+    {
+        RayDesc farRay = ray;
+        farRay.TMin = nearRay.TMax;
+        RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_FORCE_OPAQUE> farQuery;
+        farQuery.TraceRayInline(frameTlas(frame), RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_FORCE_OPAQUE,
+                                stochasticAlphaMask(float(maskSeed >> 16u) / 65536.0), farRay);
+        farQuery.Proceed();
+        if (farQuery.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+        {
+            hit = true;
+            hitT = farQuery.CommittedRayT();
+            hitInstance = farQuery.CommittedInstanceID();
+            hitPrimitive = farQuery.CommittedPrimitiveIndex();
+            hitBarycentrics = farQuery.CommittedTriangleBarycentrics();
+        }
     }
 
     GiLodSelection lod = giSelectLod(frame, position);
     float3 radiance;
     float hitDistance;
-    if (query.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+    if (hit)
     {
-        hitDistance = query.CommittedRayT();
+        hitDistance = hitT;
         // The cone spans a c0 probe cell, the footprint this ray's radiance is averaged over.
         float coneWidth = exp2(float(lod.primary)) + hitDistance * 0.2;
-        radiance = shadeSceneHit(scene, frame, ray.Origin, direction, hitDistance, query.CommittedInstanceID(),
-                                 query.CommittedPrimitiveIndex(), query.CommittedTriangleBarycentrics(), coneWidth,
-                                 0.0);
+        radiance = shadeSceneHit(scene, frame, ray.Origin, direction, hitDistance, hitInstance, hitPrimitive,
+                                 hitBarycentrics, coneWidth,
+                                 0.0, float(maskSeed & 0xffffu) / 65536.0);
     }
     else
     {

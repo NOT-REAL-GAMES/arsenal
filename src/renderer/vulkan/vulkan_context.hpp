@@ -73,7 +73,9 @@ struct FrameConstants {
     // Visibility rasterizer: mode, hybrid cluster size in pixels (float bits), the compute
     // rasterizer's 64-bit buffer descriptor, unused. compute_raster_common.slang reads byte 240.
     std::array<std::uint32_t, 4> rasterParameters{};
-    // Hybrid triangle-size threshold in pixels (float bits), unused, unused, unused.
+    // Hybrid triangle-size threshold in pixels (float bits), the occlusion buffer's descriptor
+    // (0: occlusion culling off), the visibility depth's sampled descriptor, and the words of
+    // per-instance visibility bits in front of the HZB (instance_cull.slang reads byte 256).
     std::array<std::uint32_t, 4> rasterParameters2{};
     // Per-frame draw list (draw_list_common.slang reads byte 272): its descriptor, batch
     // capacity, draw capacity, LOD error in pixels (float bits).
@@ -519,6 +521,13 @@ class VulkanContext {
     // clamping).
     std::array<std::uint32_t, 4> drawListStats_{};
     VkShaderEXT instanceCullShader_{VK_NULL_HANDLE};
+    // Two-pass occlusion culling (instance_cull.slang): one visibility bit per instance from
+    // last frame, then this frame's HZB, in one buffer shared by both frames in flight.
+    GiBuffer occlusion_;
+    // Scene whose instances the visibility bits describe; they are cleared when it changes.
+    std::uint32_t occlusionSceneIndex_{};
+    VkShaderEXT instanceOcclusionShader_{VK_NULL_HANDLE};
+    VkShaderEXT hzbBuildShader_{VK_NULL_HANDLE};
     VkShaderEXT impostorMeshShader_{VK_NULL_HANDLE};
     VkShaderEXT impostorFragmentShader_{VK_NULL_HANDLE};
     VkShaderEXT drawExpandShader_{VK_NULL_HANDLE};

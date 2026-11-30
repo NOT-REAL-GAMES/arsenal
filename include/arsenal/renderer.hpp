@@ -152,6 +152,9 @@ struct RasterConfig {
     // Instances with a baked impostor draw it instead of their meshlets when their bounds project
     // under this many pixels across (0 disables impostors).
     float impostorPixels{48.0F};
+    // Two-pass HZB occlusion culling of instances (mesh-shader rasterizer only). Off by default:
+    // on the island it costs more (HZB build and a second cull) than the instances it hides save.
+    bool occlusionCulling{false};
 };
 
 struct RendererConfig {

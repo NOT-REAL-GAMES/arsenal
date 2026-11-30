@@ -114,6 +114,16 @@ arsenal_add_slang_shader(arsenal_shader_instance_cull
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/instance_cull.slang" compute cullMain
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/impostor_common.slang"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/draw_list_common.slang")
+arsenal_add_slang_shader(arsenal_shader_instance_occlusion
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/instance_occlusion.slang" compute occlusionMain
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/instance_cull.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/impostor_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/draw_list_common.slang")
+arsenal_add_slang_shader(arsenal_shader_hzb_build
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/hzb_build.slang" compute hzbMain
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/instance_cull.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/impostor_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/draw_list_common.slang")
 arsenal_add_slang_shader(arsenal_shader_draw_expand
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/draw_expand.slang" compute expandMain
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/instance_cull.slang"
@@ -354,6 +364,8 @@ if(TARGET arsenal_shader_smoke
         arsenal_shader_compute_raster
         arsenal_shader_raster_classify
         arsenal_shader_instance_cull
+        arsenal_shader_instance_occlusion
+        arsenal_shader_hzb_build
         arsenal_shader_impostor_mesh
         arsenal_shader_impostor_fragment
         arsenal_shader_draw_expand

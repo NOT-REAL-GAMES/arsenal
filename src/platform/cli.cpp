@@ -108,6 +108,8 @@ std::expected<CommandLineOptions, std::string> parseCommandLine(int argc, char**
                 return std::unexpected("--cull-pixels must not be negative");
             }
             options.raster.cullPixels = *value;
+        } else if (argument == "--occlusion") {
+            options.raster.occlusionCulling = true;
         } else if (argument == "--impostor-pixels") {
             const auto value = requireFloat(argument);
             if (!value) {
@@ -249,6 +251,7 @@ Usage: arsenal [options]
                           (default 2; 0 keeps all)
   --impostor-pixels P     Draw instances with a baked impostor as one quad when their bounds
                           project under P pixels across (default 48; 0 never)
+  --occlusion             Two-pass HZB occlusion culling of instances (off by default)
   --raster-triangle-pixels A
                           Hybrid: clusters whose triangles average under A pixels of
                           area use compute (default 4)

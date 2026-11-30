@@ -33,7 +33,7 @@ float4 sampleMaterialTextureCone(ByteAddressBuffer scene, uint materialAddress, 
 // diffuse bounce, so their rays pass 0.
 float3 shadeSceneHit(ByteAddressBuffer scene, FrameConstants frame, float3 rayOrigin, float3 rayDirection,
                      float hitT, uint instanceIndex, uint triangleIndex, float2 hitBarycentrics, float coneWidth,
-                     float indirectScale)
+                     float indirectScale, float alphaMaskSample = -1.0)
 {
     uint primitiveTable = scene.Load<uint>(72u);
     uint lodTable = scene.Load<uint>(80u);
@@ -165,8 +165,13 @@ float3 shadeSceneHit(ByteAddressBuffer scene, FrameConstants frame, float3 rayOr
     {
         float coordinateScale = max(abs(worldPosition.x), max(abs(worldPosition.y), abs(worldPosition.z)));
         float bias = max(1.0e-4, max(coordinateScale * 2.0e-6, coneWidth * 0.05));
-        if (!traceVisibility(scene, frameTlas(frame), worldPosition + geometricNormal * bias, light, bias * 0.25,
-                             1.0e6))
+        // alphaMaskSample >= 0: the caller averages its rays, so skip the alpha tests.
+        float3 shadowOrigin = worldPosition + geometricNormal * bias;
+        bool lit = alphaMaskSample >= 0.0
+                       ? traceVisibilityStochastic(frameTlas(frame), shadowOrigin, light, bias * 0.25, 1.0e6,
+                                                   alphaMaskSample)
+                       : traceVisibility(scene, frameTlas(frame), shadowOrigin, light, bias * 0.25, 1.0e6);
+        if (!lit)
             direct = 0.0;
     }
     else if (dot(geometricNormal, light) <= 0.0)

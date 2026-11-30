@@ -6,6 +6,11 @@
 //           as batches of up to kDrawBatchMeshlets.
 // expandMain: one workgroup per batch. Frustum-culls each meshlet and appends the survivors.
 // finalizeMain: clamps the draw count and writes the classify pass's indirect dispatch.
+//
+// Two-pass occlusion culling (when FrameConstants.rasterParameters2.y names the occlusion buffer):
+// cullMain draws only the instances that were visible last frame, the HZB is built from that
+// depth (hzb_build.slang), then occlusionMain tests every instance against it, draws the newly
+// visible ones on top and records who is visible for the next frame.
 
 #ifndef ARSENAL_INSTANCE_CULL_SLANG
 #define ARSENAL_INSTANCE_CULL_SLANG
@@ -114,16 +119,151 @@ float pixelsPerUnit(float distance)
     return float(pushData.outputHeight) / (2.0 * max(distance, 1e-4) * pushData.cameraUpTan.w);
 }
 
-[shader("compute")]
-[numthreads(64, 1, 1)]
-void cullMain(uint3 threadId: SV_DispatchThreadID)
+
+// rasterParameters2 (FrameConstants byte 256): y = occlusion buffer (0 when disabled), z = the
+// visibility depth's sampled descriptor, w = words of per-instance visibility bits before the HZB.
+struct OcclusionParameters
+{
+    uint buffer;
+    uint depth;
+    uint bitWords;
+};
+
+OcclusionParameters loadOcclusionParameters(uint frameConstantsDescriptorIndex)
+{
+    ByteAddressBuffer constants = ResourceDescriptorHeap[frameConstantsDescriptorIndex];
+    // Scalar loads: a vector load here miscompiles next to loadDrawParameters' in expandMain.
+    OcclusionParameters parameters;
+    parameters.buffer = constants.Load<uint>(260u);
+    parameters.depth = constants.Load<uint>(264u);
+    parameters.bitWords = constants.Load<uint>(268u);
+    return parameters;
+}
+
+// The HZB is a min-depth (reverse-Z: farthest) pyramid stored as floats after the visibility
+// bits. Level 0 halves the output; each further level halves the one before, rounding up, until
+// both sides are 1.
+uint2 hzbLevelExtent(uint level)
+{
+    uint2 extent = uint2(pushData.outputWidth, pushData.outputHeight);
+    for (uint index = 0u; index <= level; ++index)
+        extent = (extent + 1u) / 2u;
+    return extent;
+}
+
+uint hzbLevelCount()
+{
+    uint2 extent = uint2(pushData.outputWidth, pushData.outputHeight);
+    uint count = 0u;
+    do
+    {
+        extent = (extent + 1u) / 2u;
+        ++count;
+    } while (any(extent > 1u));
+    return count;
+}
+
+// Word offset of a level's first texel within the occlusion buffer.
+uint hzbLevelOffset(OcclusionParameters occlusion, uint level)
+{
+    uint offset = occlusion.bitWords;
+    uint2 extent = uint2(pushData.outputWidth, pushData.outputHeight);
+    for (uint index = 0u; index < level; ++index)
+    {
+        extent = (extent + 1u) / 2u;
+        offset += extent.x * extent.y;
+    }
+    return offset;
+}
+
+// True when the sphere's bounding box lies entirely behind this frame's HZB. Anything crossing
+// the near plane, or too large for a 2x2 footprint on the coarsest level, counts as visible.
+bool hzbOccluded(OcclusionParameters occlusion, float3 center, float radius)
+{
+    float2 output = float2(pushData.outputWidth, pushData.outputHeight);
+    float2 minimum = float2(1.0e30);
+    float2 maximum = float2(-1.0e30);
+    float nearest = 0.0;
+    for (uint corner = 0u; corner < 8u; ++corner)
+    {
+        float3 offset = float3((corner & 1u) != 0u ? radius : -radius, (corner & 2u) != 0u ? radius : -radius,
+                               (corner & 4u) != 0u ? radius : -radius);
+        float4 world = float4(center + offset, 1.0);
+        float4 clip = float4(dot(pushData.mvpRow0, world), dot(pushData.mvpRow1, world),
+                             dot(pushData.mvpRow2, world), dot(pushData.mvpRow3, world));
+        if (clip.w <= 1.0e-4)
+            return false;
+        float2 pixel = (clip.xy / clip.w * 0.5 + 0.5) * output;
+        minimum = min(minimum, pixel);
+        maximum = max(maximum, pixel);
+        nearest = max(nearest, clip.z / clip.w);
+    }
+    minimum = clamp(minimum, 0.0, output);
+    maximum = clamp(maximum, 0.0, output);
+    if (any(maximum <= minimum))
+        return false;
+    float size = max(maximum.x - minimum.x, maximum.y - minimum.y);
+    uint levels = hzbLevelCount();
+    uint level = uint(max(int(ceil(log2(max(size, 1.0)))) - 1, 0));
+    if (level >= levels)
+        return false;
+    uint2 extent = hzbLevelExtent(level);
+    uint shift = level + 1u;
+    uint2 first = min(uint2(minimum) >> shift, extent - 1u);
+    uint2 last = min(uint2(max(maximum - 1.0, 0.0)) >> shift, extent - 1u);
+    if (any(last - first > 1u))
+        return false;
+    RWByteAddressBuffer buffer = ResourceDescriptorHeap[occlusion.buffer];
+    uint base = hzbLevelOffset(occlusion, level);
+    float farthest = 1.0e30;
+    for (uint y = first.y; y <= last.y; ++y)
+        for (uint x = first.x; x <= last.x; ++x)
+            farthest = min(farthest, asfloat(buffer.Load((base + y * extent.x + x) * 4u)));
+    return nearest < farthest;
+}
+
+bool instanceWasVisible(OcclusionParameters occlusion, uint instanceIndex)
+{
+    RWByteAddressBuffer buffer = ResourceDescriptorHeap[occlusion.buffer];
+    return (buffer.Load((instanceIndex >> 5u) * 4u) & (1u << (instanceIndex & 31u))) != 0u;
+}
+
+void recordInstanceVisibility(OcclusionParameters occlusion, uint instanceIndex, bool was, bool now)
+{
+    if (was == now)
+        return;
+    RWByteAddressBuffer buffer = ResourceDescriptorHeap[occlusion.buffer];
+    uint bit = 1u << (instanceIndex & 31u);
+    uint ignored;
+    if (now)
+        buffer.InterlockedOr((instanceIndex >> 5u) * 4u, bit, ignored);
+    else
+        buffer.InterlockedAnd((instanceIndex >> 5u) * 4u, ~bit, ignored);
+}
+
+// Whether a frustum- and size-visible instance draws in this pass, recording its visibility.
+bool occlusionDecision(OcclusionParameters occlusion, uint instanceIndex, uint pass, float3 center, float radius)
+{
+    bool was = instanceWasVisible(occlusion, instanceIndex);
+    if (pass == 0u)
+        return was;
+    bool now = !hzbOccluded(occlusion, center, radius);
+    recordInstanceVisibility(occlusion, instanceIndex, was, now);
+    return now && !was;
+}
+
+// pass 0 (cullMain): before the HZB exists; with occlusion on, draws last frame's visible set.
+// pass 1 (occlusionMain): after it; draws what pass 0 missed and records visibility.
+void cullInstances(uint instanceIndex, uint pass)
 {
     if (pushData.renderScene == 0u)
         return;
     DrawParameters parameters = loadDrawParameters(pushData.frameConstantsDescriptorIndex);
-    uint instanceIndex = threadId.x;
+    OcclusionParameters occlusion = loadOcclusionParameters(pushData.frameConstantsDescriptorIndex);
+    bool occlusionCulling = occlusion.buffer != 0u;
     bool visible = false;
     bool impostorVisible = false;
+    bool recorded = false;
     uint meshletOffset = 0u;
     uint meshletCount = 0u;
     ByteAddressBuffer scene = ResourceDescriptorHeap[pushData.sceneDescriptorIndex];
@@ -157,6 +297,12 @@ void cullMain(uint3 threadId: SV_DispatchThreadID)
                 impostorVisible = (instanceFlags & kInstanceImpostorPrimary) != 0u &&
                                   impostorDiameter >= parameters.minimumPixels &&
                                   sphereVisible(impostorCenter, impostorRadius);
+                if (impostorVisible && occlusionCulling)
+                {
+                    recorded = true;
+                    impostorVisible = occlusionDecision(occlusion, instanceIndex, pass, impostorCenter,
+                                                        impostorRadius);
+                }
             }
         }
         float radius = 0.5 * length(extent) * scale;
@@ -165,8 +311,17 @@ void cullMain(uint3 threadId: SV_DispatchThreadID)
         float surfaceDistance = max(distance - radius, 0.0);
         float projection = pixelsPerUnit(surfaceDistance);
         bool inside = surfaceDistance <= 0.0;
-        if (!useImpostor && sphereVisible(center, radius) &&
-            (inside || 2.0 * radius * projection >= parameters.minimumPixels))
+        bool candidate = !useImpostor && sphereVisible(center, radius) &&
+                         (inside || 2.0 * radius * projection >= parameters.minimumPixels);
+        if (candidate && occlusionCulling)
+        {
+            recorded = true;
+            candidate = occlusionDecision(occlusion, instanceIndex, pass, center, radius);
+        }
+        // Instances that fail the frustum or size test are not visible next frame either.
+        if (!recorded && occlusionCulling && pass == 1u)
+            recordInstanceVisibility(occlusion, instanceIndex, instanceWasVisible(occlusion, instanceIndex), false);
+        if (candidate)
         {
             uint lodOffset = scene.Load<uint>(primitiveAddress + 16u);
             uint lodCount = max(scene.Load<uint>(primitiveAddress + 24u), 1u);
@@ -224,6 +379,20 @@ void cullMain(uint3 threadId: SV_DispatchThreadID)
         list.Store<uint2>(drawListBatchAddress(parameters, slot),
                           uint2(instanceIndex, first | ((count - 1u) << kDrawBatchFirstBits)));
     }
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void cullMain(uint3 threadId: SV_DispatchThreadID)
+{
+    cullInstances(threadId.x, 0u);
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void occlusionMain(uint3 threadId: SV_DispatchThreadID)
+{
+    cullInstances(threadId.x, 1u);
 }
 
 [shader("compute")]
