@@ -392,10 +392,18 @@ Renderer::loadSceneAsync(const std::filesystem::path& path, const SceneLoadOptio
                 load->progress.store(1.0F, std::memory_order_relaxed);
                 load->stage.store(SceneLoadStage::Cancelled, std::memory_order_release);
             };
+            // Scene errors are raised deep in the asset and upload paths; name the device here.
+            const auto withDevice = [&](RendererError error) {
+                if (error.deviceName.empty()) {
+                    error.deviceName = implementation->capabilities.deviceName;
+                    error.driverVersion = implementation->capabilities.driverVersion;
+                }
+                return error;
+            };
             const auto fail = [&](RendererError error) {
                 {
                     std::lock_guard resultLock(load->resultMutex);
-                    load->error = std::move(error);
+                    load->error = withDevice(std::move(error));
                 }
                 load->progress.store(1.0F, std::memory_order_relaxed);
                 load->stage.store(SceneLoadStage::Failed, std::memory_order_release);
@@ -541,7 +549,7 @@ Renderer::loadSceneAsync(const std::filesystem::path& path, const SceneLoadOptio
                         if (!detailUpload) {
                             if (!stop.stop_requested()) {
                                 std::lock_guard resultLock(load->resultMutex);
-                                load->error = std::move(detailUpload.error());
+                                load->error = withDevice(std::move(detailUpload.error()));
                             }
                             break;
                         }
@@ -578,7 +586,7 @@ Renderer::loadSceneAsync(const std::filesystem::path& path, const SceneLoadOptio
                     }
                 } else if (!stop.stop_requested()) {
                     std::lock_guard resultLock(load->resultMutex);
-                    load->error = std::move(textureDetails.error());
+                    load->error = withDevice(std::move(textureDetails.error()));
                 }
                 {
                     std::lock_guard resultLock(load->resultMutex);
