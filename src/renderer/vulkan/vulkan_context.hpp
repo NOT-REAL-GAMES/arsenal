@@ -144,6 +144,8 @@ struct SceneBinding {
     std::uint32_t meshletCount{};
     // Cooked instances, each a candidate for the per-frame draw list.
     std::uint32_t instanceCount{};
+    // Baked octahedral impostors (CookedImpostor) the instances may draw instead.
+    std::uint32_t impostorCount{};
     // LOD-0 meshlets with alpha-blended or transmissive materials, found at upload.
     std::uint32_t transparentDrawCount{};
     VkBuffer transparentSortBuffer{VK_NULL_HANDLE};
@@ -340,6 +342,7 @@ class VulkanContext {
         std::uint32_t descriptorIndex{};
         std::uint32_t meshletCount{};
         std::uint32_t instanceCount{};
+        std::uint32_t impostorCount{};
         std::array<float, 3> center{};
         std::array<float, 3> halfExtent{};
         std::vector<GpuTexture> textures;
@@ -512,9 +515,12 @@ class VulkanContext {
     GiBuffer drawList_;
     // Host copies of each frame slot's draw-list header, for the benchmark statistics.
     GiBuffer drawStats_;
-    // Last read: instances that passed culling, cluster batches, meshlet draws (before clamping).
-    std::array<std::uint32_t, 3> drawListStats_{};
+    // Last read: instances that passed culling, cluster batches, meshlet draws, impostors (before
+    // clamping).
+    std::array<std::uint32_t, 4> drawListStats_{};
     VkShaderEXT instanceCullShader_{VK_NULL_HANDLE};
+    VkShaderEXT impostorMeshShader_{VK_NULL_HANDLE};
+    VkShaderEXT impostorFragmentShader_{VK_NULL_HANDLE};
     VkShaderEXT drawExpandShader_{VK_NULL_HANDLE};
     VkShaderEXT drawFinalizeShader_{VK_NULL_HANDLE};
     VkShaderEXT rasterClassifyShader_{VK_NULL_HANDLE};

@@ -1,3 +1,4 @@
+#include "gi_common.slang"
 #include "reflection_common.slang"
 #include "hit_shading.slang"
 
@@ -81,6 +82,32 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     float belowSurface = dot(direction, surface.geometricNormal);
     if (belowSurface <= 1.0e-4)
         direction = normalize(direction - surface.geometricNormal * (belowSurface * 2.0 - 1.0e-3));
+
+    // Rough lobes take the split radiance cascades instead of a ray: the cascade-0 irradiance
+    // around the reflected direction, over pi, is the radiance a wide lobe averages, and it is
+    // already occluded by the scene (a forest reflects its trees, not the sky). Without GI, or
+    // where no probe exists yet, they fall back to the prefiltered environment.
+    if (surface.roughness > frame.reflectionParameters.w)
+    {
+        float3 radiance = environmentRadiance(direction, surface.roughness) * pushData.sunColorEnvironment.w;
+        if ((frame.flags & kFrameFlagGlobalIllumination) != 0u)
+        {
+            GiConstants gi = loadGiConstants(frame);
+            GiLodSelection lod = giSelectLod(frame, position);
+            float4 gathered = giGatherIrradiance(frame, gi, position, direction, lod.primary, false);
+            if (gathered.w <= 0.0)
+                gathered = giGatherIrradiance(frame, gi, position, direction, lod.primary, true);
+            if (gathered.w > 0.0)
+                radiance = gathered.rgb * (1.0 / kPi);
+            // The probes sit in open space between leaves and miss the canopy's own occlusion; the
+            // pixel's diffuse occlusion (gathered over open irradiance, from gi_composite) restores it.
+            RWTexture2D<float4> albedo = ResourceDescriptorHeap[frame.diffuseAlbedo];
+            radiance *= saturate(albedo[pixel].a);
+        }
+        radiance = isfinite(luminance(radiance)) ? max(radiance, 0.0) : float3(0.0);
+        radianceImage[cell] = float4(radiance, 1.0e6);
+        return;
+    }
 
     float pixelSpread = frame.previousCameraPositionPixelSpread.w;
     float coordinateScale = max(abs(position.x), max(abs(position.y), abs(position.z)));

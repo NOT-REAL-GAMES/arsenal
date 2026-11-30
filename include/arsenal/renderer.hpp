@@ -57,6 +57,9 @@ struct ReflectionConfig {
     float fireflyLuminance{64.0F};
     // History is clamped to this many standard deviations around the local sample mean.
     float historyClampSigma{1.5F};
+    // Surfaces rougher than this skip the reflection ray and read the split radiance cascades
+    // (the prefiltered environment without GI): one ray cannot resolve so wide a lobe.
+    float maximumTracedRoughness{0.5F};
 };
 
 // Split Radiance Cascades (Freeman, Sannikov, Pitt-Francis 2026): one diffuse bounce from sparse
@@ -146,6 +149,9 @@ struct RasterConfig {
     // most lodErrorPixels; instances whose bounds project under cullPixels across are skipped.
     float lodErrorPixels{2.0F};
     float cullPixels{2.0F};
+    // Instances with a baked impostor draw it instead of their meshlets when their bounds project
+    // under this many pixels across (0 disables impostors).
+    float impostorPixels{48.0F};
 };
 
 struct RendererConfig {
@@ -312,6 +318,7 @@ struct RendererMetrics {
     std::uint32_t drawListVisibleInstances{};
     std::uint32_t drawListBatches{};
     std::uint32_t drawListDraws{};
+    std::uint32_t drawListImpostors{};
     std::vector<double> transparentMilliseconds;
     std::vector<double> exposureMilliseconds;
     std::vector<double> smaaMilliseconds;

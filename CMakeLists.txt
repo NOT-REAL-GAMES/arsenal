@@ -41,7 +41,8 @@ else()
         COMPILE_OPTIONS $<$<CONFIG:Debug>:-O2>)
 endif()
 
-add_library(arsenal_cooker STATIC src/assets/gltf_cooker.cpp src/assets/texture_cooker.cpp)
+add_library(arsenal_cooker STATIC src/assets/gltf_cooker.cpp src/assets/impostor_baker.cpp
+            src/assets/texture_cooker.cpp)
 add_library(arsenal::cooker ALIAS arsenal_cooker)
 target_include_directories(arsenal_cooker PUBLIC include PRIVATE src)
 target_link_libraries(arsenal_cooker
@@ -111,14 +112,25 @@ arsenal_add_slang_shader(arsenal_shader_compute_raster
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/draw_list_common.slang")
 arsenal_add_slang_shader(arsenal_shader_instance_cull
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/instance_cull.slang" compute cullMain
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/impostor_common.slang"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/draw_list_common.slang")
 arsenal_add_slang_shader(arsenal_shader_draw_expand
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/draw_expand.slang" compute expandMain
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/instance_cull.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/impostor_common.slang"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/draw_list_common.slang")
 arsenal_add_slang_shader(arsenal_shader_draw_finalize
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/draw_finalize.slang" compute finalizeMain
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/instance_cull.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/impostor_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/draw_list_common.slang")
+arsenal_add_slang_shader(arsenal_shader_impostor_mesh
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/impostor.slang" mesh meshMain
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/impostor_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/draw_list_common.slang")
+arsenal_add_slang_shader(arsenal_shader_impostor_fragment
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/impostor.slang" fragment fragmentMain
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/impostor_common.slang"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/draw_list_common.slang")
 arsenal_add_slang_shader(arsenal_shader_raster_classify
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/raster_classify.slang" compute main
@@ -144,14 +156,16 @@ arsenal_add_slang_shader(arsenal_shader_pbr_compute
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/pbr.slang" compute main
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/proxima_ggx.slang"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/ray_tracing.slang"
-    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/scene_common.slang")
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/scene_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/impostor_common.slang")
 arsenal_add_slang_shader(arsenal_shader_reflection_trace
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/reflection_trace.slang" compute main
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/proxima_ggx.slang"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/ray_tracing.slang"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/scene_common.slang"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/reflection_common.slang"
-    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/hit_shading.slang")
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/hit_shading.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/gi_common.slang")
 arsenal_add_slang_shader(arsenal_shader_reflection_temporal
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/reflection_temporal.slang" compute main
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/proxima_ggx.slang"
@@ -263,15 +277,24 @@ arsenal_add_slang_shader(arsenal_shader_transparent_sort
 arsenal_add_slang_shader(arsenal_shader_forward_task
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/forward.slang" amplification taskMain
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/proxima_ggx.slang"
-    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/ray_tracing.slang")
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/ray_tracing.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/scene_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/gi_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/reflection_common.slang")
 arsenal_add_slang_shader(arsenal_shader_forward_mesh
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/forward.slang" mesh meshMain
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/proxima_ggx.slang"
-    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/ray_tracing.slang")
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/ray_tracing.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/scene_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/gi_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/reflection_common.slang")
 arsenal_add_slang_shader(arsenal_shader_forward_fragment
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/forward.slang" fragment fragmentMain
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/proxima_ggx.slang"
-    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/ray_tracing.slang")
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/ray_tracing.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/scene_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/gi_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/reflection_common.slang")
 arsenal_add_slang_shader(arsenal_shader_exposure_histogram
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/exposure_histogram.slang" compute main)
 arsenal_add_slang_shader(arsenal_shader_exposure_reduce
@@ -331,6 +354,8 @@ if(TARGET arsenal_shader_smoke
         arsenal_shader_compute_raster
         arsenal_shader_raster_classify
         arsenal_shader_instance_cull
+        arsenal_shader_impostor_mesh
+        arsenal_shader_impostor_fragment
         arsenal_shader_draw_expand
         arsenal_shader_draw_finalize
         arsenal_shader_raster_resolve

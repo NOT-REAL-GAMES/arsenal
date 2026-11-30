@@ -313,4 +313,38 @@ float4 giUnpackHalf4(uint2 packed)
     return float4(giUnpackHalf2(packed.x), giUnpackHalf2(packed.y));
 }
 
+// Gathers from this frame's probes, or with usePrevious from last frame's, which covers probes
+// that this frame dropped for lack of pool space.
+float4 giGatherIrradiance(FrameConstants frame, GiConstants gi, float3 position, float3 normal, int lod,
+                          bool usePrevious)
+{
+    RWStructuredBuffer<uint2> irradiance = ResourceDescriptorHeap[usePrevious ? gi.previous.z : gi.misc.x];
+    float3 continuous = position / giProbeSpacing(lod, 0u) - 0.5;
+    int3 base = int3(floor(continuous));
+    float3 fraction = continuous - float3(base);
+    float basis[9];
+    giShBasis(normal, basis);
+    float3 sum = 0.0;
+    float weightSum = 0.0;
+    for (uint corner = 0u; corner < 8u; ++corner)
+    {
+        int3 offset = int3(corner & 1u, (corner >> 1u) & 1u, corner >> 2u);
+        float3 axisWeight = lerp(1.0 - fraction, fraction, float3(offset));
+        float weight = axisWeight.x * axisWeight.y * axisWeight.z;
+        if (weight <= 1.0e-6)
+            continue;
+        uint64_t key = giKey(base + offset, lod);
+        uint slot = usePrevious ? giFindPrevious(frame, gi, key) : giFind(gi, 0u, key);
+        if (slot == kGiInvalid || giUnpackHalf4(irradiance[slot * 9u]).w <= 0.0)
+            continue;
+        float3 value = 0.0;
+        for (uint coefficient = 0u; coefficient < 9u; ++coefficient)
+            value += giUnpackHalf4(irradiance[slot * 9u + coefficient]).rgb * basis[coefficient];
+        sum += max(value, 0.0) * weight;
+        weightSum += weight;
+    }
+    return float4(weightSum > 0.0 ? sum / weightSum : float3(0.0), weightSum);
+}
+
+
 #endif

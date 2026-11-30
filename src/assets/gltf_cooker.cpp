@@ -1,6 +1,7 @@
 #include "arsenal/gltf_cooker.hpp"
 
 #include "arsenal/cooked_scene.hpp"
+#include "assets/impostor_baker.hpp"
 #include "assets/texture_cooker.hpp"
 
 #include <algorithm>
@@ -40,7 +41,7 @@ namespace arsenal::assets {
 namespace {
 
 constexpr std::string_view kCookerIdentity =
-    "arsenal-cooker-v9|fastgltf-0d1b67a|meshoptimizer-1.1|mikktspace-3e895b4|"
+    "arsenal-cooker-v10-impostors|fastgltf-0d1b67a|meshoptimizer-1.1|mikktspace-3e895b4|"
     "bc7enc-b943862-direct-p16|texture-bc-pages-v2|rt-pages-v1|gltf-y-up-to-z-up-v2";
 
 [[nodiscard]] std::uint32_t resolveWorkerCount(std::uint32_t requested) {
@@ -773,7 +774,8 @@ struct InstanceData {
     std::vector<CookedDraw> draws;
 };
 
-[[nodiscard]] InstanceData buildInstances(const fastgltf::Asset& asset, const GeometryData& geometry) {
+[[nodiscard]] InstanceData buildInstances(const fastgltf::Asset& asset, const GeometryData& geometry,
+                                          std::span<const std::uint32_t> meshImpostors) {
     InstanceData result;
     std::vector<std::uint32_t> roots;
     if (!asset.scenes.empty()) {
@@ -820,7 +822,10 @@ struct InstanceData {
                     primitives.push_back(static_cast<std::uint32_t>(primitiveIndex));
                 }
             }
+            const std::uint32_t impostor =
+                *node.meshIndex < meshImpostors.size() ? meshImpostors[*node.meshIndex] : kInvalidIndex;
             const auto addInstance = [&](const Matrix4& transform, bool instanced) {
+                bool primary = true;
                 for (const std::uint32_t primitiveIndex : primitives) {
                     const CookedLod& lod = geometry.lods[geometry.primitives[primitiveIndex].lodOffset];
                     CookedInstance instance;
@@ -831,6 +836,11 @@ struct InstanceData {
                     instance.meshletOffset = static_cast<std::uint32_t>(lod.meshletOffset);
                     instance.meshletCount = lod.meshletCount;
                     instance.flags = instanced ? kCookedInstanceGpuInstanced : 0U;
+                    if (instanced && impostor != kInvalidIndex) {
+                        instance.flags |= (impostor + 1U) << kCookedInstanceImpostorShift;
+                        instance.flags |= primary ? kCookedInstanceImpostorPrimary : 0U;
+                        primary = false;
+                    }
                     const std::uint32_t instanceIndex = static_cast<std::uint32_t>(result.instances.size());
                     result.instances.push_back(instance);
                     // The renderer builds its per-frame draw list from the instances on the GPU;
@@ -863,8 +873,14 @@ struct InstanceData {
     return result;
 }
 
+struct ImpostorSet {
+    // Per glTF mesh: its impostor, or kInvalidIndex.
+    std::vector<std::uint32_t> meshImpostors;
+    std::vector<ImpostorBake> bakes;
+};
+
 [[nodiscard]] std::vector<std::byte> buildMeshChunk(const GeometryData& geometry,
-                                                    const fastgltf::Asset& asset) {
+                                                    const fastgltf::Asset& asset, const ImpostorSet& impostors) {
     std::vector<std::byte> bytes(sizeof(CookedMeshHeader));
     CookedMeshHeader header;
     header.vertexStride = sizeof(PackedVertex);
@@ -880,7 +896,30 @@ struct InstanceData {
     for (const fastgltf::Material& material : asset.materials) {
         materials.push_back(makeMaterial(material));
     }
-    const InstanceData instanceData = buildInstances(asset, geometry);
+    // Impostor k: material asset.materials.size() + k, its two atlases the glTF textures after
+    // the asset's own (buildTextureChunk appends them in the same order).
+    std::vector<CookedImpostor> impostorTable;
+    impostorTable.reserve(impostors.bakes.size());
+    for (std::size_t index = 0; index < impostors.bakes.size(); ++index) {
+        const ImpostorBake& bake = impostors.bakes[index];
+        CookedMaterial material;
+        material.surface = {0.0F, 1.0F, 1.0F, 1.0F};
+        material.optical[0] = 0.5F;
+        addFlag(material.flags, CookedMaterialFlags::AlphaMask);
+        material.textures[static_cast<std::size_t>(CookedTextureSlot::BaseColor)].textureIndex =
+            static_cast<std::uint32_t>(asset.textures.size() + index * 2U);
+        material.textures[static_cast<std::size_t>(CookedTextureSlot::MetallicRoughness)].textureIndex =
+            static_cast<std::uint32_t>(asset.textures.size() + index * 2U + 1U);
+        CookedImpostor impostor;
+        impostor.center = bake.center;
+        impostor.radius = bake.radius;
+        impostor.materialIndex = static_cast<std::uint32_t>(materials.size());
+        impostor.grid = bake.grid;
+        impostor.tile = bake.tile;
+        materials.push_back(material);
+        impostorTable.push_back(impostor);
+    }
+    const InstanceData instanceData = buildInstances(asset, geometry, impostors.meshImpostors);
     header.primitiveOffset = appendArray(bytes, std::span{geometry.primitives});
     header.lodOffset = appendArray(bytes, std::span{geometry.lods});
     header.vertexOffset = appendArray(bytes, std::span{geometry.vertices});
@@ -894,6 +933,8 @@ struct InstanceData {
     header.instanceOffset = appendArray(bytes, std::span<const CookedInstance>{instanceData.instances});
     header.drawCount = instanceData.draws.size();
     header.drawOffset = appendArray(bytes, std::span<const CookedDraw>{instanceData.draws});
+    header.impostorCount = impostorTable.size();
+    header.impostorOffset = appendArray(bytes, std::span<const CookedImpostor>{impostorTable});
     std::memcpy(bytes.data(), &header, sizeof(header));
     return bytes;
 }
@@ -1169,10 +1210,18 @@ struct TextureChunkBuild {
     return CookedTextureSemantic::Linear;
 }
 
+// Images the cooker made rather than read (impostor atlases), cooked after the asset's own:
+// image asset.images.size() + k, texture asset.textures.size() + k, sampled clamped.
+struct GeneratedImage {
+    const DecodedImage* image{};
+    CookedTextureSemantic semantic{CookedTextureSemantic::Linear};
+};
+
 [[nodiscard]] std::expected<TextureChunkBuild, std::string>
-buildTextureChunk(const fastgltf::Asset& asset, std::uint32_t requestedWorkerCount) {
+buildTextureChunk(const fastgltf::Asset& asset, std::uint32_t requestedWorkerCount,
+                  std::span<const GeneratedImage> generated) {
     std::vector<std::vector<std::byte>> sourceImages;
-    sourceImages.reserve(asset.images.size());
+    sourceImages.reserve(asset.images.size() + generated.size());
     for (std::size_t index = 0; index < asset.images.size(); ++index) {
         auto copied = copyImage(asset, asset.images[index]);
         if (!copied) {
@@ -1180,6 +1229,7 @@ buildTextureChunk(const fastgltf::Asset& asset, std::uint32_t requestedWorkerCou
         }
         sourceImages.push_back(std::move(copied->first));
     }
+    sourceImages.resize(asset.images.size() + generated.size());
 
     std::vector<CookedTexture> textures;
     textures.reserve(asset.textures.size());
@@ -1196,12 +1246,28 @@ buildTextureChunk(const fastgltf::Asset& asset, std::uint32_t requestedWorkerCou
     }
 
     std::vector<CookedSampler> samplers;
-    samplers.reserve(asset.samplers.size());
+    samplers.reserve(asset.samplers.size() + 1U);
     for (const fastgltf::Sampler& source : asset.samplers) {
         samplers.push_back(makeSampler(source));
     }
+    if (!generated.empty()) {
+        CookedSampler clamped;
+        clamped.addressU = CookedAddressMode::ClampToEdge;
+        clamped.addressV = CookedAddressMode::ClampToEdge;
+        const auto samplerIndex = static_cast<std::uint32_t>(samplers.size());
+        samplers.push_back(clamped);
+        for (std::size_t index = 0; index < generated.size(); ++index) {
+            CookedTexture texture;
+            texture.imageIndex = static_cast<std::uint32_t>(asset.images.size() + index);
+            texture.samplerIndex = samplerIndex;
+            textures.push_back(texture);
+        }
+    }
     constexpr std::size_t kSemanticCount = static_cast<std::size_t>(CookedTextureSemantic::ScalarA) + 1U;
-    std::vector<std::array<bool, kSemanticCount>> imageUsage(asset.images.size());
+    std::vector<std::array<bool, kSemanticCount>> imageUsage(asset.images.size() + generated.size());
+    for (std::size_t index = 0; index < generated.size(); ++index) {
+        imageUsage[asset.images.size() + index][static_cast<std::size_t>(generated[index].semantic)] = true;
+    }
     for (const fastgltf::Material& sourceMaterial : asset.materials) {
         const CookedMaterial material = makeMaterial(sourceMaterial);
         for (std::size_t slot = 0; slot < material.textures.size(); ++slot) {
@@ -1221,7 +1287,7 @@ buildTextureChunk(const fastgltf::Asset& asset, std::uint32_t requestedWorkerCou
         CookedTextureSemantic semantic{};
     };
     std::vector<VariantRequest> requests;
-    std::vector<std::vector<std::size_t>> requestsByImage(asset.images.size());
+    std::vector<std::vector<std::size_t>> requestsByImage(imageUsage.size());
     for (std::size_t imageIndex = 0; imageIndex < imageUsage.size(); ++imageIndex) {
         for (std::size_t semanticIndex = 0; semanticIndex < kSemanticCount; ++semanticIndex) {
             if (!imageUsage[imageIndex][semanticIndex]) {
@@ -1237,7 +1303,7 @@ buildTextureChunk(const fastgltf::Asset& asset, std::uint32_t requestedWorkerCou
     std::atomic_size_t nextImage{};
     const std::uint32_t workerCount =
         std::min<std::uint32_t>(resolveWorkerCount(requestedWorkerCount),
-                                std::max(1U, static_cast<std::uint32_t>(asset.images.size())));
+                                std::max(1U, static_cast<std::uint32_t>(sourceImages.size())));
     std::vector<std::jthread> workers;
     workers.reserve(workerCount);
     for (std::uint32_t worker = 0; worker < workerCount; ++worker) {
@@ -1248,6 +1314,13 @@ buildTextureChunk(const fastgltf::Asset& asset, std::uint32_t requestedWorkerCou
                     return;
                 }
                 if (requestsByImage[imageIndex].empty()) {
+                    continue;
+                }
+                if (imageIndex >= asset.images.size()) {
+                    const DecodedImage& image = *generated[imageIndex - asset.images.size()].image;
+                    for (const std::size_t requestIndex : requestsByImage[imageIndex]) {
+                        cookedVariants[requestIndex].emplace(cookGpuTexture(image, requests[requestIndex].semantic));
+                    }
                     continue;
                 }
                 auto decoded = decodeImageRgba8(sourceImages[imageIndex]);
@@ -1516,6 +1589,175 @@ promoteCutoutMaterials(fastgltf::Asset& asset, std::uint32_t requestedWorkerCoun
     return promoted;
 }
 
+// Octahedral impostors for every glTF mesh placed by EXT_mesh_gpu_instancing at least
+// kImpostorMinimumInstances times: distant copies draw as one quad instead of their meshlets.
+constexpr std::size_t kImpostorMinimumInstances = 8;
+constexpr std::uint32_t kImpostorGrid = 8;
+constexpr std::uint32_t kImpostorTextureSize = 512;
+
+[[nodiscard]] std::uint32_t impostorTile(float radius) {
+    if (radius < 0.3F) {
+        return 32U;
+    }
+    return radius < 3.0F ? 64U : 128U;
+}
+
+[[nodiscard]] std::expected<ImpostorSet, std::string>
+buildImpostors(const fastgltf::Asset& asset, const GeometryData& geometry, std::uint32_t requestedWorkerCount) {
+    ImpostorSet result;
+    result.meshImpostors.assign(asset.meshes.size(), kInvalidIndex);
+    std::vector<std::size_t> placements(asset.meshes.size());
+    for (const fastgltf::Node& node : asset.nodes) {
+        if (!node.meshIndex || *node.meshIndex >= asset.meshes.size() || node.instancingAttributes.empty()) {
+            continue;
+        }
+        std::size_t count = std::numeric_limits<std::size_t>::max();
+        for (const fastgltf::Attribute& attribute : node.instancingAttributes) {
+            if (attribute.accessorIndex < asset.accessors.size()) {
+                count = std::min(count, asset.accessors[attribute.accessorIndex].count);
+            }
+        }
+        if (count != std::numeric_limits<std::size_t>::max()) {
+            placements[*node.meshIndex] += count;
+        }
+    }
+    std::vector<std::vector<std::uint32_t>> meshPrimitives(asset.meshes.size());
+    for (std::size_t index = 0; index < geometry.primitives.size(); ++index) {
+        const CookedPrimitive& primitive = geometry.primitives[index];
+        if (primitive.meshIndex < asset.meshes.size() && primitive.lodCount != 0) {
+            meshPrimitives[primitive.meshIndex].push_back(static_cast<std::uint32_t>(index));
+        }
+    }
+
+    const auto baseColorImage = [&](std::uint32_t materialIndex) -> std::size_t {
+        if (materialIndex >= asset.materials.size()) {
+            return std::numeric_limits<std::size_t>::max();
+        }
+        const fastgltf::Material& material = asset.materials[materialIndex];
+        if (!material.pbrData.baseColorTexture ||
+            material.pbrData.baseColorTexture->textureIndex >= asset.textures.size()) {
+            return std::numeric_limits<std::size_t>::max();
+        }
+        const fastgltf::Texture& texture = asset.textures[material.pbrData.baseColorTexture->textureIndex];
+        const auto image = texture.imageIndex ? texture.imageIndex : texture.basisuImageIndex;
+        return image && *image < asset.images.size() ? *image : std::numeric_limits<std::size_t>::max();
+    };
+    const auto drawable = [&](std::uint32_t materialIndex) {
+        if (materialIndex >= asset.materials.size()) {
+            return true;
+        }
+        const fastgltf::Material& material = asset.materials[materialIndex];
+        return material.alphaMode != fastgltf::AlphaMode::Blend && !material.transmission;
+    };
+
+    std::vector<std::size_t> meshes;
+    std::vector<bool> wantedImages(asset.images.size());
+    for (std::size_t meshIndex = 0; meshIndex < asset.meshes.size(); ++meshIndex) {
+        if (placements[meshIndex] < kImpostorMinimumInstances || meshPrimitives[meshIndex].empty()) {
+            continue;
+        }
+        bool any = false;
+        for (const std::uint32_t primitiveIndex : meshPrimitives[meshIndex]) {
+            const std::uint32_t materialIndex = geometry.primitives[primitiveIndex].materialIndex;
+            if (!drawable(materialIndex)) {
+                continue;
+            }
+            any = true;
+            if (const std::size_t image = baseColorImage(materialIndex); image < wantedImages.size()) {
+                wantedImages[image] = true;
+            }
+        }
+        if (any) {
+            meshes.push_back(meshIndex);
+        }
+    }
+    if (meshes.empty()) {
+        return result;
+    }
+
+    const std::uint32_t workerCount = resolveWorkerCount(requestedWorkerCount);
+    std::vector<DecodedImage> images(asset.images.size());
+    std::vector<std::string> errors(asset.images.size());
+    {
+        std::atomic_size_t next{};
+        std::vector<std::jthread> workers;
+        for (std::uint32_t worker = 0; worker < workerCount; ++worker) {
+            workers.emplace_back([&] {
+                for (std::size_t index; (index = next.fetch_add(1, std::memory_order_relaxed)) < images.size();) {
+                    if (!wantedImages[index]) {
+                        continue;
+                    }
+                    auto copied = copyImage(asset, asset.images[index]);
+                    if (!copied) {
+                        errors[index] = copied.error();
+                        continue;
+                    }
+                    auto decoded = decodeImageRgba8(copied->first);
+                    if (!decoded) {
+                        errors[index] = std::string{decoded.error()};
+                        continue;
+                    }
+                    images[index] = reduceImage(*decoded, kImpostorTextureSize);
+                }
+            });
+        }
+    }
+    for (std::size_t index = 0; index < errors.size(); ++index) {
+        if (!errors[index].empty()) {
+            return std::unexpected("impostor image " + std::to_string(index) + ": " + errors[index]);
+        }
+    }
+
+    result.bakes.resize(meshes.size());
+    {
+        std::atomic_size_t next{};
+        std::vector<std::jthread> workers;
+        for (std::uint32_t worker = 0; worker < workerCount; ++worker) {
+            workers.emplace_back([&] {
+                for (std::size_t slot; (slot = next.fetch_add(1, std::memory_order_relaxed)) < meshes.size();) {
+                    std::vector<ImpostorSource> sources;
+                    float radius = 0.0F;
+                    for (const std::uint32_t primitiveIndex : meshPrimitives[meshes[slot]]) {
+                        const CookedPrimitive& primitive = geometry.primitives[primitiveIndex];
+                        if (!drawable(primitive.materialIndex)) {
+                            continue;
+                        }
+                        const CookedLod& lod = geometry.lods[primitive.lodOffset];
+                        ImpostorSource source;
+                        source.vertices = std::span{geometry.vertices}.subspan(primitive.vertexOffset,
+                                                                               primitive.vertexCount);
+                        source.indices = std::span{geometry.indices}.subspan(lod.indexOffset, lod.indexCount);
+                        source.positionMinimum = primitive.positionMinimum;
+                        source.positionExtent = primitive.positionExtent;
+                        if (primitive.materialIndex < asset.materials.size()) {
+                            const fastgltf::Material& material = asset.materials[primitive.materialIndex];
+                            for (std::size_t channel = 0; channel < 4U; ++channel) {
+                                source.baseColor[channel] = material.pbrData.baseColorFactor[channel];
+                            }
+                            const std::size_t image = baseColorImage(primitive.materialIndex);
+                            source.texture = image < images.size() ? &images[image] : nullptr;
+                            source.alphaTest = material.alphaMode == fastgltf::AlphaMode::Mask;
+                            source.alphaCutoff = material.alphaCutoff;
+                            source.roughness = material.pbrData.roughnessFactor;
+                            source.doubleSided = material.doubleSided;
+                        }
+                        const float extent = std::sqrt(primitive.positionExtent[0] * primitive.positionExtent[0] +
+                                                       primitive.positionExtent[1] * primitive.positionExtent[1] +
+                                                       primitive.positionExtent[2] * primitive.positionExtent[2]);
+                        radius = std::max(radius, extent * 0.5F);
+                        sources.push_back(source);
+                    }
+                    result.bakes[slot] = bakeImpostor(sources, kImpostorGrid, impostorTile(radius));
+                }
+            });
+        }
+    }
+    for (std::size_t slot = 0; slot < meshes.size(); ++slot) {
+        result.meshImpostors[meshes[slot]] = static_cast<std::uint32_t>(slot);
+    }
+    return result;
+}
+
 } // namespace
 
 std::expected<CookResult, std::string> cookGltf(const std::filesystem::path& input,
@@ -1612,14 +1854,24 @@ std::expected<CookResult, std::string> cookGltf(const std::filesystem::path& inp
     if (!sceneChunk) {
         return std::unexpected(std::move(sceneChunk.error()));
     }
-    std::vector<std::byte> meshChunk = buildMeshChunk(*geometry, asset);
+    auto impostors = buildImpostors(asset, *geometry, options.workerThreads);
+    if (!impostors) {
+        return std::unexpected(std::move(impostors.error()));
+    }
+    std::vector<std::byte> meshChunk = buildMeshChunk(*geometry, asset, *impostors);
     std::vector<std::byte> rayTracingChunk = buildRayTracingChunk(*geometry);
     const double geometryMilliseconds = elapsedMilliseconds(geometryStarted);
     TextureChunkBuild textureChunk;
     bool hasTextureChunk{};
     const auto textureStarted = std::chrono::steady_clock::now();
-    if (!asset.images.empty() || !asset.textures.empty()) {
-        auto textures = buildTextureChunk(asset, options.workerThreads);
+    if (!asset.images.empty() || !asset.textures.empty() || !impostors->bakes.empty()) {
+        std::vector<GeneratedImage> generated;
+        generated.reserve(impostors->bakes.size() * 2U);
+        for (const ImpostorBake& bake : impostors->bakes) {
+            generated.push_back({&bake.albedo, CookedTextureSemantic::Srgb});
+            generated.push_back({&bake.data, CookedTextureSemantic::Linear});
+        }
+        auto textures = buildTextureChunk(asset, options.workerThreads, generated);
         if (!textures) {
             return std::unexpected(std::move(textures.error()));
         }

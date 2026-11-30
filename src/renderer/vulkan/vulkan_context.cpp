@@ -61,6 +61,8 @@ constexpr std::uint32_t kRasterListCapacity = 1U << 24U;
 // to 64 meshlets. The visibility task shader launches 2^22 mesh groups per task group.
 constexpr std::uint32_t kDrawListCapacity = kRasterListCapacity;
 constexpr std::uint32_t kDrawBatchCapacity = 1U << 23U;
+// Impostor quads the draw list holds (impostor.slang, 32 per mesh-shader group).
+constexpr std::uint32_t kImpostorCapacity = 1U << 22U;
 constexpr std::uint32_t kDrawListHeaderWords = 16U;
 constexpr std::uint32_t kVisibilityTaskGroups = kDrawListCapacity >> 22U;
 constexpr std::uint32_t kOpaqueCopyMipLevels = 7;
@@ -1526,6 +1528,17 @@ VulkanContext::createSmokeShader(const RendererCapabilities& capabilities) {
         !result) {
         return result;
     }
+    if (auto result = createShader("impostor.mesh.spv", "main", VK_SHADER_STAGE_MESH_BIT_EXT,
+                                   VK_SHADER_STAGE_FRAGMENT_BIT,
+                                   kHeapShader | VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT, impostorMeshShader_);
+        !result) {
+        return result;
+    }
+    if (auto result = createShader("impostor.fragment.spv", "main", VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                                   kHeapShader, impostorFragmentShader_);
+        !result) {
+        return result;
+    }
     if (auto result = createShader("draw_expand.compute.spv", "main", VK_SHADER_STAGE_COMPUTE_BIT, 0,
                                    kHeapShader, drawExpandShader_);
         !result) {
@@ -2641,7 +2654,7 @@ std::expected<void, RendererError> VulkanContext::createGiResources() {
 std::expected<void, RendererError> VulkanContext::createRasterResources() {
     {
         const VkDeviceSize drawListSize =
-            (kDrawListHeaderWords + 2ULL * kDrawBatchCapacity + 2ULL * kDrawListCapacity) *
+            (kDrawListHeaderWords + 2ULL * kDrawBatchCapacity + 2ULL * kDrawListCapacity + kImpostorCapacity) *
             sizeof(std::uint32_t);
         VkBufferCreateInfo drawListInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         drawListInfo.size = drawListSize;
@@ -3107,7 +3120,7 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
             vmaInvalidateAllocation(allocator_, drawStats_.allocation, 0, VK_WHOLE_SIZE) == VK_SUCCESS) {
             const auto* header =
                 static_cast<const std::uint32_t*>(drawStats_.mapped) + currentFrame_ * kDrawListHeaderWords;
-            drawListStats_ = {header[8], header[0], header[3]};
+            drawListStats_ = {header[8], header[0], header[3], header[9]};
         }
         recordInterval(visibilitySamples_, 0, 1);
         recordInterval(pbrShadowSamples_, 1, 2);
@@ -3432,7 +3445,8 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
         constants.reflectionFiltered = targets.reflectionFiltered.storageDescriptorIndex;
         constants.reflectionParameters = {static_cast<float>(config_.reflections.maximumHistoryFrames),
                                           config_.reflections.fireflyLuminance,
-                                          config_.reflections.historyClampSigma, 0.0F};
+                                          config_.reflections.historyClampSigma,
+                                          config_.reflections.maximumTracedRoughness};
         // Reduced-resolution reflection cells trace from a different pixel each frame: a Halton
         // (2, 3) point in the cell, cycling every 16 frames. Full-resolution cells use their centre.
         std::uint32_t reflectionSampleOffset = 0x80008000U;
@@ -3460,8 +3474,8 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
                                    targets.shadowMask.storageDescriptorIndex, 0U, 0U};
         constants.drawParameters = {drawList_.descriptorIndex, kDrawBatchCapacity, kDrawListCapacity,
                                     std::bit_cast<std::uint32_t>(config_.raster.lodErrorPixels)};
-        constants.drawParameters2 = {scene.instanceCount,
-                                     std::bit_cast<std::uint32_t>(config_.raster.cullPixels), 0U, 0U};
+        constants.drawParameters2 = {scene.instanceCount, std::bit_cast<std::uint32_t>(config_.raster.cullPixels),
+                                     std::bit_cast<std::uint32_t>(config_.raster.impostorPixels), kImpostorCapacity};
         constants.rasterParameters2 = {std::bit_cast<std::uint32_t>(config_.raster.trianglePixels), 0U, 0U,
                                        0U};
         constants.rasterParameters = {computeRaster ? static_cast<std::uint32_t>(config_.raster.mode) : 0U,
@@ -3619,7 +3633,8 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
         // Last frame's readers are done before the header is reset.
         barrier(kDrawReaders, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
                 VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-        constexpr std::array<std::uint32_t, kDrawListHeaderWords> kHeader{0U, 1U, 1U, 0U, 0U, 1U, 1U, 0U};
+        constexpr std::array<std::uint32_t, kDrawListHeaderWords> kHeader{0U, 1U, 1U, 0U, 0U, 1U, 1U, 0U,
+                                                                          0U, 0U, 0U, 1U, 1U, 0U};
         vkCmdUpdateBuffer(frame.commandBuffer, drawList_.buffer, 0, sizeof(kHeader), kHeader.data());
         barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, kReadWrite);
@@ -3813,6 +3828,15 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
                         kGraphicsStages.data(), graphicsShaders.data());
     // Each task group launches up to 2^22 of the draw list's mesh groups (visibility.slang).
     vkCmdDrawMeshTasksEXT(frame.commandBuffer, buildDrawList ? kVisibilityTaskGroups : 1U, 1, 1);
+    if (buildDrawList && scene.impostorCount != 0U) {
+        // This frame's impostor quads, 32 per mesh group, counted by the finalize pass.
+        const std::array<VkShaderEXT, 4> impostorShaders{VK_NULL_HANDLE, VK_NULL_HANDLE, impostorMeshShader_,
+                                                         impostorFragmentShader_};
+        vkCmdBindShadersEXT(frame.commandBuffer, static_cast<std::uint32_t>(kGraphicsStages.size()),
+                            kGraphicsStages.data(), impostorShaders.data());
+        vkCmdDrawMeshTasksIndirectEXT(frame.commandBuffer, drawList_.buffer, 10U * sizeof(std::uint32_t), 1,
+                                      3U * sizeof(std::uint32_t));
+    }
     if (computeRaster) {
         // Merge the compute rasterizer's winners (raster_resolve.slang); drawn indirectly so it is
         // skipped when the compute list is empty. SV_Depth with the GREATER test
@@ -4797,6 +4821,7 @@ RendererMetrics VulkanContext::metrics() const {
     result.drawListVisibleInstances = drawListStats_[0];
     result.drawListBatches = drawListStats_[1];
     result.drawListDraws = drawListStats_[2];
+    result.drawListImpostors = drawListStats_[3];
     result.transparentMilliseconds = transparentSamples_;
     result.exposureMilliseconds = exposureSamples_;
     result.smaaMilliseconds = smaaSamples_;
@@ -5775,6 +5800,7 @@ std::expected<SceneBinding, RendererError> VulkanContext::uploadSceneCache(Prepa
         !rangeFits(header.materialOffset, header.materialCount, sizeof(assets::CookedMaterial)) ||
         !rangeFits(header.instanceOffset, header.instanceCount, sizeof(assets::CookedInstance)) ||
         !rangeFits(header.drawOffset, header.drawCount, sizeof(assets::CookedDraw)) ||
+        !rangeFits(header.impostorOffset, header.impostorCount, sizeof(assets::CookedImpostor)) ||
         header.drawCount > std::numeric_limits<std::uint32_t>::max()) {
         return std::unexpected(RendererError{RendererErrorCode::AssetFailure,
                                              "scene mesh chunk has an invalid version or range table"});
@@ -6104,6 +6130,7 @@ std::expected<SceneBinding, RendererError> VulkanContext::uploadSceneCache(Prepa
     scene.descriptorIndex = static_cast<std::uint32_t>(descriptor->offset / resourceDescriptorStride_);
     scene.meshletCount = static_cast<std::uint32_t>(header.drawCount);
     scene.instanceCount = static_cast<std::uint32_t>(header.instanceCount);
+    scene.impostorCount = static_cast<std::uint32_t>(header.impostorCount);
     spdlog::info("Scene geometry: {} instances, {} meshlets, {} static draws, {:.1f} MiB",
                  header.instanceCount, header.meshletCount, header.drawCount,
                  static_cast<double>(bytes.size()) / (1024.0 * 1024.0));
@@ -6386,6 +6413,7 @@ std::expected<SceneBinding, RendererError> VulkanContext::uploadSceneCache(Prepa
                                .transparentSortDescriptorIndex = scene.transparentSortDescriptorIndex,
                                .meshletCount = scene.meshletCount,
                                .instanceCount = scene.instanceCount,
+                               .impostorCount = scene.impostorCount,
                                .transparentDrawCount = scene.transparentDrawCount,
                                .transparentSortBuffer = scene.transparentSortBuffer,
                                .center = scene.center,
@@ -7908,7 +7936,8 @@ void VulkanContext::shutdown() {
             vkDestroyShaderEXT(device_, rasterResolveMeshShader_, nullptr);
             rasterResolveMeshShader_ = VK_NULL_HANDLE;
         }
-        for (VkShaderEXT* shader : {&instanceCullShader_, &drawExpandShader_, &drawFinalizeShader_}) {
+        for (VkShaderEXT* shader : {&instanceCullShader_, &drawExpandShader_, &drawFinalizeShader_,
+                                    &impostorMeshShader_, &impostorFragmentShader_}) {
             if (*shader != VK_NULL_HANDLE) {
                 vkDestroyShaderEXT(device_, *shader, nullptr);
                 *shader = VK_NULL_HANDLE;

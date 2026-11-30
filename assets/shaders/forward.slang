@@ -1,42 +1,7 @@
-#include "proxima_ggx.slang"
-#include "ray_tracing.slang"
+#include "gi_common.slang"
+#include "reflection_common.slang"
 
-static const uint kInvalidIndex = 0xffffffffu;
-static const float kPi = 3.14159265358979323846;
 
-struct FramePushData
-{
-    uint sceneDescriptorIndex;
-    uint renderScene;
-    uint drawCount;
-    uint wireframe;
-    float4 mvpRow0;
-    float4 mvpRow1;
-    float4 mvpRow2;
-    float4 mvpRow3;
-    uint visibilityDescriptorIndex;
-    uint barycentricDescriptorIndex;
-    uint hdrStorageDescriptorIndex;
-    uint hdrSampledDescriptorIndex;
-    uint outputWidth;
-    uint outputHeight;
-    uint showEnvironment;
-    uint outputMode;
-    float4 cameraPosition;
-    float4 cameraRightTanAspect;
-    float4 cameraUpTan;
-    float4 cameraForwardExposure;
-    float4 sunDirectionIntensity;
-    float4 sunColorEnvironment;
-    uint exposureDescriptorIndex;
-    uint environmentDescriptorIndex;
-    uint frameConstantsDescriptorIndex;
-    uint cameraCut;
-    float4 exposureParameters;
-    float4 exposureAdaptation;
-};
-
-[[vk::push_constant]] FramePushData pushData;
 
 struct Payload { uint unused; };
 struct Vertex
@@ -50,41 +15,16 @@ struct Vertex
 };
 struct Primitive { uint materialIndex : MATERIAL0; };
 
-uint loadByte(ByteAddressBuffer buffer, uint address)
-{
-    uint word = buffer.Load<uint>(address & ~3u);
-    return (word >> ((address & 3u) * 8u)) & 0xffu;
-}
-float unpackFloat16(uint bits)
-{
-    float sign = (bits & 0x8000u) != 0 ? -1.0 : 1.0;
-    uint exponent = (bits >> 10u) & 0x1fu;
-    uint mantissa = bits & 0x3ffu;
-    if (exponent == 0u) return sign * float(mantissa) * (1.0 / 16777216.0);
-    if (exponent == 31u) return sign * (mantissa == 0u ? asfloat(0x7f800000u) : asfloat(0x7fc00000u));
-    return sign * (1.0 + float(mantissa) / 1024.0) * exp2(float(int(exponent) - 15));
-}
-float unpackSnorm16(uint bits)
-{
-    int value = int(bits << 16u) >> 16;
-    return max(float(value) / 32767.0, -1.0);
-}
-float3 transformPoint(float4 row0, float4 row1, float4 row2, float3 point)
-{
-    float4 value = float4(point, 1.0);
-    return float3(dot(row0, value), dot(row1, value), dot(row2, value));
-}
+
+
+
+
 float3 transformDirection(float4 row0, float4 row1, float4 row2, float3 direction)
 {
     return normalize(float3(dot(row0.xyz, direction), dot(row1.xyz, direction),
                             dot(row2.xyz, direction)));
 }
-float3 transformNormal(float4 row0, float4 row1, float4 row2, float3 normal)
-{
-    return normalize(float3(dot(cross(row1.xyz, row2.xyz), normal),
-                            dot(cross(row2.xyz, row0.xyz), normal),
-                            dot(cross(row0.xyz, row1.xyz), normal)));
-}
+
 
 [shader("amplification")]
 [numthreads(1, 1, 1)]
@@ -200,19 +140,7 @@ void meshMain(uint threadIndex : SV_GroupIndex, uint3 groupId : SV_GroupID,
     }
 }
 
-float2 transformUv(ByteAddressBuffer scene, uint bindingAddress, float2 uv0, float2 uv1)
-{
-    float2 uv = scene.Load<uint>(bindingAddress + 4u) == 1u ? uv1 : uv0;
-    float2 offset = float2(asfloat(scene.Load<uint>(bindingAddress + 8u)),
-                           asfloat(scene.Load<uint>(bindingAddress + 12u)));
-    float2 scale = float2(asfloat(scene.Load<uint>(bindingAddress + 16u)),
-                          asfloat(scene.Load<uint>(bindingAddress + 20u)));
-    float angle = asfloat(scene.Load<uint>(bindingAddress + 24u));
-    float sine, cosine;
-    sincos(angle, sine, cosine);
-    uv *= scale;
-    return float2(cosine * uv.x - sine * uv.y, sine * uv.x + cosine * uv.y) + offset;
-}
+
 float4 sampleSlot(ByteAddressBuffer scene, uint materialAddress, uint slot, float2 uv0, float2 uv1,
                   float4 fallback)
 {
@@ -326,9 +254,47 @@ float4 fragmentMain(Vertex input, float3 barycentrics : SV_Barycentrics,
         environmentSpecular = environment(reflect(-view, normal), roughness) *
                               (iblFresnel * (1.0 - 0.45 * roughness) + 0.04 * roughness);
     }
-    surfaceDiffuse += environmentDiffuse(normal) * diffuseColor * (1.0 - iblFresnel) /
-                      kPi * pushData.sunColorEnvironment.w;
-    surfaceSpecular += environmentSpecular * pushData.sunColorEnvironment.w;
+    // The same lighting the visibility-buffer surfaces get: the sun through the scene's ray
+    // traced shadows, and the split radiance cascades' irradiance in place of the open sky,
+    // which also scales the cubemap specular by how occluded the surface is (gi_composite).
+    FrameConstants frame = loadFrameConstants(pushData.frameConstantsDescriptorIndex);
+    // Derivatives first: helper lanes take no part in the ray query below.
+    float footprint = max(length(ddx(input.worldPosition)), length(ddy(input.worldPosition)));
+    if (frameHasTlas(frame) && pushData.cameraPosition.w >= 0.5 && !IsHelperLane())
+    {
+        float3 geometric = normalize(input.normal);
+        float3 offsetNormal = dot(geometric, light) >= 0.0 ? geometric : -geometric;
+        float coordinateScale = max(abs(input.worldPosition.x),
+                                    max(abs(input.worldPosition.y), abs(input.worldPosition.z)));
+        float bias = max(1.0e-4, max(coordinateScale * 2.0e-6, footprint * 0.02));
+        if (!traceVisibility(scene, frameTlas(frame), input.worldPosition + offsetNormal * bias, light,
+                             bias * 0.25, 1.0e6))
+        {
+            surfaceDiffuse = 0.0;
+            surfaceSpecular = 0.0;
+        }
+    }
+    float3 openIrradiance = environmentDiffuse(normal);
+    float3 irradiance = openIrradiance;
+    float specularOcclusion = 1.0;
+    if ((frame.flags & kFrameFlagGlobalIllumination) != 0u)
+    {
+        GiConstants gi = loadGiConstants(frame);
+        GiLodSelection lod = giSelectLod(frame, input.worldPosition);
+        float4 gathered = giGatherIrradiance(frame, gi, input.worldPosition, normal, lod.primary, false);
+        if (gathered.w <= 0.0)
+            gathered = giGatherIrradiance(frame, gi, input.worldPosition, normal, lod.primary, true);
+        if (gathered.w > 0.0)
+        {
+            // Gathered irradiance already carries the environment intensity.
+            irradiance = gathered.rgb / max(pushData.sunColorEnvironment.w, 1.0e-6);
+            specularOcclusion = clamp(luminance(gathered.rgb) /
+                                          max(luminance(openIrradiance * pushData.sunColorEnvironment.w), 1.0e-4),
+                                      0.0, frame.giJitter.w);
+        }
+    }
+    surfaceDiffuse += irradiance * diffuseColor * (1.0 - iblFresnel) / kPi * pushData.sunColorEnvironment.w;
+    surfaceSpecular += environmentSpecular * pushData.sunColorEnvironment.w * specularOcclusion;
     float3 emissiveFactor = float3(asfloat(scene.Load<uint>(materialAddress + 16u)),
                                    asfloat(scene.Load<uint>(materialAddress + 20u)),
                                    asfloat(scene.Load<uint>(materialAddress + 24u)));

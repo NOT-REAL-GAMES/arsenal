@@ -213,6 +213,8 @@ float3 backgroundDirection(uint2 pixel)
                      pushData.cameraUpTan.xyz * (ndc.y * pushData.cameraUpTan.w));
 }
 
+static const float kAnyHitAlphaMip = 2.0;
+
 float sampleShadowAlpha(ByteAddressBuffer scene, uint instanceIndex, uint triangleIndex,
                         float2 candidateBarycentrics)
 {
@@ -251,7 +253,9 @@ float sampleShadowAlpha(ByteAddressBuffer scene, uint instanceIndex, uint triang
         float2 uv = transformUv(scene, bindingAddress, uv0, uv1);
         Texture2D<float4> texture = ResourceDescriptorHeap[textureIndex];
         SamplerState sampler = SamplerDescriptorHeap[samplerIndex];
-        alpha *= texture.SampleLevel(sampler, uv, 0.0).a;
+        // A coarser mip: any-hit tests are incoherent, and mip 0 of a 2K card atlas thrashes the
+        // texture cache for a cut-out that a quarter of the resolution resolves as well.
+        alpha *= texture.SampleLevel(sampler, uv, kAnyHitAlphaMip).a;
     }
     return alpha - asfloat(scene.Load<uint>(materialAddress + 48u));
 }

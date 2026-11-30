@@ -11,7 +11,7 @@ inline constexpr std::array<char, 4> kMeshChunkMagic{'A', 'M', 'S', 'H'};
 inline constexpr std::array<char, 4> kTextureChunkMagic{'A', 'T', 'E', 'X'};
 inline constexpr std::array<char, 4> kRayTracingChunkMagic{'A', 'R', 'R', 'T'};
 inline constexpr std::uint32_t kCookedSceneVersion = 5;
-inline constexpr std::uint32_t kCookedMeshVersion = 9;
+inline constexpr std::uint32_t kCookedMeshVersion = 10;
 inline constexpr std::uint32_t kCookedTextureVersion = 3;
 inline constexpr std::uint32_t kCookedRayTracingVersion = 1;
 inline constexpr std::uint32_t kInvalidMaterial = ~std::uint32_t{};
@@ -133,6 +133,8 @@ struct CookedMeshHeader {
     std::uint64_t instanceOffset{};
     std::uint64_t drawCount{};
     std::uint64_t drawOffset{};
+    std::uint64_t impostorCount{};
+    std::uint64_t impostorOffset{};
 };
 
 struct CookedInstance {
@@ -147,6 +149,23 @@ struct CookedInstance {
 
 // CookedInstance::flags: placed by EXT_mesh_gpu_instancing, so absent from the static draw list.
 inline constexpr std::uint32_t kCookedInstanceGpuInstanced = 1U;
+// The first primitive of an instance that has an impostor: it alone draws the impostor, and
+// the instance's other primitives are skipped while the impostor stands in.
+inline constexpr std::uint32_t kCookedInstanceImpostorPrimary = 2U;
+// Bits 8..31: impostor index + 1, or 0 when the instance has none.
+inline constexpr std::uint32_t kCookedInstanceImpostorShift = 8U;
+
+// Octahedral impostor of one glTF mesh (impostor_baker.hpp): grid x grid orthographic views of
+// its bounding sphere in mesh space. The material holds the albedo-coverage atlas in its base
+// colour slot and the normal-depth-roughness atlas in its metallic-roughness slot.
+struct CookedImpostor {
+    std::array<float, 3> center{};
+    float radius{};
+    std::uint32_t materialIndex{kInvalidMaterial};
+    std::uint32_t grid{};
+    std::uint32_t tile{};
+    std::uint32_t reserved{};
+};
 
 struct CookedDraw {
     std::uint32_t instanceIndex{};
@@ -288,7 +307,8 @@ static_assert(sizeof(CookedSceneHeader) == 144);
 static_assert(sizeof(CookedNode) == 80);
 static_assert(sizeof(CookedTextureBinding) == 32);
 static_assert(sizeof(CookedMaterial) == 512);
-static_assert(sizeof(CookedMeshHeader) == 176);
+static_assert(sizeof(CookedMeshHeader) == 192);
+static_assert(sizeof(CookedImpostor) == 32);
 static_assert(sizeof(CookedInstance) == 64);
 static_assert(sizeof(CookedDraw) == 8);
 static_assert(sizeof(CookedTextureHeader) == 72);

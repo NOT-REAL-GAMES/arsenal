@@ -1,4 +1,5 @@
 #include "scene_common.slang"
+#include "impostor_common.slang"
 
 float traceSunVisibility(ByteAddressBuffer scene, FrameConstants frame, float3 worldPosition,
                          float3 geometricNormal, float3 light)
@@ -84,64 +85,126 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     uint materialTable = scene.Load<uint>(136u);
     uint instanceTable = scene.Load<uint>(152u);
 
-    uint instanceAddress = instanceTable + visibility.x * 64u;
-    float4 worldRow0 = float4(asfloat(scene.Load<uint>(instanceAddress + 0u)),
-                              asfloat(scene.Load<uint>(instanceAddress + 4u)),
-                              asfloat(scene.Load<uint>(instanceAddress + 8u)),
-                              asfloat(scene.Load<uint>(instanceAddress + 12u)));
-    float4 worldRow1 = float4(asfloat(scene.Load<uint>(instanceAddress + 16u)),
-                              asfloat(scene.Load<uint>(instanceAddress + 20u)),
-                              asfloat(scene.Load<uint>(instanceAddress + 24u)),
-                              asfloat(scene.Load<uint>(instanceAddress + 28u)));
-    float4 worldRow2 = float4(asfloat(scene.Load<uint>(instanceAddress + 32u)),
-                              asfloat(scene.Load<uint>(instanceAddress + 36u)),
-                              asfloat(scene.Load<uint>(instanceAddress + 40u)),
-                              asfloat(scene.Load<uint>(instanceAddress + 44u)));
-    uint primitiveIndex = scene.Load<uint>(instanceAddress + 48u);
-    uint meshletIndex = visibility.y >> 8u;
-    uint triangleIndex = visibility.y & 0xffu;
-    uint meshletAddress = meshletTable + meshletIndex * 80u;
-    uint meshletVertexOffset = scene.Load<uint>(meshletAddress + 0u);
-    uint meshletTriangleOffset = scene.Load<uint>(meshletAddress + 8u);
-    uint triangleAddress = meshletTriangleTable + meshletTriangleOffset + triangleIndex * 3u;
-    uint3 localIndices = uint3(loadByte(scene, triangleAddress), loadByte(scene, triangleAddress + 1u),
-                               loadByte(scene, triangleAddress + 2u));
-    uint3 vertexIndices = uint3(
-        scene.Load<uint>(meshletVertexTable + (meshletVertexOffset + localIndices.x) * 4u),
-        scene.Load<uint>(meshletVertexTable + (meshletVertexOffset + localIndices.y) * 4u),
-        scene.Load<uint>(meshletVertexTable + (meshletVertexOffset + localIndices.z) * 4u));
-    uint primitiveAddress = primitiveTable + primitiveIndex * 64u;
-    uint primitiveVertexOffset = scene.Load<uint>(primitiveAddress + 0u);
-    uint materialIndex = scene.Load<uint>(primitiveAddress + 28u);
-    float3 minimum = float3(asfloat(scene.Load<uint>(primitiveAddress + 40u)),
-                            asfloat(scene.Load<uint>(primitiveAddress + 44u)),
-                            asfloat(scene.Load<uint>(primitiveAddress + 48u)));
-    float3 extent = float3(asfloat(scene.Load<uint>(primitiveAddress + 52u)),
-                           asfloat(scene.Load<uint>(primitiveAddress + 56u)),
-                           asfloat(scene.Load<uint>(primitiveAddress + 60u)));
-    uint3 addresses = (primitiveVertexOffset + vertexIndices) * 32u + vertexTable;
-    float2 storedBary = barycentricImage.Load(int3(pixel, 0));
-    float3 bary = float3(storedBary, max(0.0, 1.0 - storedBary.x - storedBary.y));
-    float3 localPosition = loadPosition(scene, addresses.x, minimum, extent) * bary.x +
-                           loadPosition(scene, addresses.y, minimum, extent) * bary.y +
-                           loadPosition(scene, addresses.z, minimum, extent) * bary.z;
-    float3 localNormal = normalize(loadNormal(scene, addresses.x) * bary.x +
-                                   loadNormal(scene, addresses.y) * bary.y +
-                                   loadNormal(scene, addresses.z) * bary.z);
-    float4 localTangent = loadTangent(scene, addresses.x) * bary.x +
-                          loadTangent(scene, addresses.y) * bary.y +
-                          loadTangent(scene, addresses.z) * bary.z;
-    float2 uv0 = loadUv(scene, addresses.x, 0u) * bary.x + loadUv(scene, addresses.y, 0u) * bary.y +
-                 loadUv(scene, addresses.z, 0u) * bary.z;
-    float2 uv1 = loadUv(scene, addresses.x, 1u) * bary.x + loadUv(scene, addresses.y, 1u) * bary.y +
-                 loadUv(scene, addresses.z, 1u) * bary.z;
-    float3 worldPosition = transformPoint(worldRow0, worldRow1, worldRow2, localPosition);
-    float3 geometricNormal = transformNormal(worldRow0, worldRow1, worldRow2, localNormal);
-    float3 normal = geometricNormal;
-    float3 tangent = normalize(transformPoint(float4(worldRow0.xyz, 0.0), float4(worldRow1.xyz, 0.0),
-                                              float4(worldRow2.xyz, 0.0), localTangent.xyz));
-    tangent = normalize(tangent - normal * dot(normal, tangent));
-    float3 bitangent = cross(normal, tangent) * (localTangent.w < 0.0 ? -1.0 : 1.0);
+    // Outputs of the surface reconstruction: a triangle of the visibility buffer, or a texel of
+    // an impostor's atlases (impostor.slang).
+    float3 bary = float3(1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0);
+    float2 uv0 = float2(0.0);
+    float2 uv1 = float2(0.0);
+    float3 worldPosition;
+    float3 geometricNormal;
+    float3 normal;
+    float3 tangent;
+    float3 bitangent;
+    uint materialIndex = kInvalidIndex;
+    bool impostor = impostorPixel(visibility);
+    float4 impostorAlbedo = float4(1.0);
+    float impostorRoughness = 1.0;
+    if (impostor)
+    {
+        uint instanceAddress = instanceTable + visibility.x * 64u;
+        float4 row0 = float4(asfloat(scene.Load<uint>(instanceAddress + 0u)), asfloat(scene.Load<uint>(instanceAddress + 4u)),
+                             asfloat(scene.Load<uint>(instanceAddress + 8u)), asfloat(scene.Load<uint>(instanceAddress + 12u)));
+        float4 row1 = float4(asfloat(scene.Load<uint>(instanceAddress + 16u)), asfloat(scene.Load<uint>(instanceAddress + 20u)),
+                             asfloat(scene.Load<uint>(instanceAddress + 24u)), asfloat(scene.Load<uint>(instanceAddress + 28u)));
+        float4 row2 = float4(asfloat(scene.Load<uint>(instanceAddress + 32u)), asfloat(scene.Load<uint>(instanceAddress + 36u)),
+                             asfloat(scene.Load<uint>(instanceAddress + 40u)), asfloat(scene.Load<uint>(instanceAddress + 44u)));
+        Impostor record = loadImpostor(scene, (scene.Load<uint>(instanceAddress + 60u) >> kInstanceImpostorShift) - 1u);
+        float2 atlasUv = barycentricImage.Load(int3(pixel, 0));
+        float grid = float(record.grid);
+        uint2 cell = min(uint2(atlasUv * grid), uint2(record.grid - 1u, record.grid - 1u));
+        float2 tile = atlasUv * grid - float2(cell);
+        float3 direction = impostorCellDirection(record, cell);
+        float3 right;
+        float3 up;
+        impostorBasis(direction, right, up);
+        uint bindingAddress = materialTable + record.materialIndex * 512u + 128u;
+        float4 data = float4(0.5, 0.5, 0.5, 1.0);
+        for (uint slot = 0u; slot < 2u; ++slot)
+        {
+            uint textureIndex = scene.Load<uint>(bindingAddress + slot * 32u);
+            if (textureIndex == kInvalidIndex)
+                continue;
+            Texture2D<float4> atlas = ResourceDescriptorHeap[textureIndex];
+            SamplerState sampler = SamplerDescriptorHeap[scene.Load<uint>(bindingAddress + slot * 32u + 28u)];
+            float4 value = atlas.SampleLevel(sampler, atlasUv, 0.0);
+            if (slot == 0u)
+                impostorAlbedo = value;
+            else
+                data = value;
+        }
+        float3 localPosition = record.center +
+                               (right * (tile.x * 2.0 - 1.0) + up * (1.0 - tile.y * 2.0) +
+                                direction * (data.b * 2.0 - 1.0)) * record.radius;
+        float3 localNormal = octahedralDirection(data.rg);
+        worldPosition = transformPoint(row0, row1, row2, localPosition);
+        geometricNormal = transformNormal(row0, row1, row2, localNormal);
+        normal = geometricNormal;
+        float3 helper = abs(normal.z) < 0.999 ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
+        tangent = normalize(cross(helper, normal));
+        bitangent = cross(normal, tangent);
+        impostorRoughness = data.a;
+    }
+    else
+    {
+        uint instanceAddress = instanceTable + visibility.x * 64u;
+        float4 worldRow0 = float4(asfloat(scene.Load<uint>(instanceAddress + 0u)),
+                                  asfloat(scene.Load<uint>(instanceAddress + 4u)),
+                                  asfloat(scene.Load<uint>(instanceAddress + 8u)),
+                                  asfloat(scene.Load<uint>(instanceAddress + 12u)));
+        float4 worldRow1 = float4(asfloat(scene.Load<uint>(instanceAddress + 16u)),
+                                  asfloat(scene.Load<uint>(instanceAddress + 20u)),
+                                  asfloat(scene.Load<uint>(instanceAddress + 24u)),
+                                  asfloat(scene.Load<uint>(instanceAddress + 28u)));
+        float4 worldRow2 = float4(asfloat(scene.Load<uint>(instanceAddress + 32u)),
+                                  asfloat(scene.Load<uint>(instanceAddress + 36u)),
+                                  asfloat(scene.Load<uint>(instanceAddress + 40u)),
+                                  asfloat(scene.Load<uint>(instanceAddress + 44u)));
+        uint primitiveIndex = scene.Load<uint>(instanceAddress + 48u);
+        uint meshletIndex = visibility.y >> 8u;
+        uint triangleIndex = visibility.y & 0xffu;
+        uint meshletAddress = meshletTable + meshletIndex * 80u;
+        uint meshletVertexOffset = scene.Load<uint>(meshletAddress + 0u);
+        uint meshletTriangleOffset = scene.Load<uint>(meshletAddress + 8u);
+        uint triangleAddress = meshletTriangleTable + meshletTriangleOffset + triangleIndex * 3u;
+        uint3 localIndices = uint3(loadByte(scene, triangleAddress), loadByte(scene, triangleAddress + 1u),
+                                   loadByte(scene, triangleAddress + 2u));
+        uint3 vertexIndices = uint3(
+            scene.Load<uint>(meshletVertexTable + (meshletVertexOffset + localIndices.x) * 4u),
+            scene.Load<uint>(meshletVertexTable + (meshletVertexOffset + localIndices.y) * 4u),
+            scene.Load<uint>(meshletVertexTable + (meshletVertexOffset + localIndices.z) * 4u));
+        uint primitiveAddress = primitiveTable + primitiveIndex * 64u;
+        uint primitiveVertexOffset = scene.Load<uint>(primitiveAddress + 0u);
+        materialIndex = scene.Load<uint>(primitiveAddress + 28u);
+        float3 minimum = float3(asfloat(scene.Load<uint>(primitiveAddress + 40u)),
+                                asfloat(scene.Load<uint>(primitiveAddress + 44u)),
+                                asfloat(scene.Load<uint>(primitiveAddress + 48u)));
+        float3 extent = float3(asfloat(scene.Load<uint>(primitiveAddress + 52u)),
+                               asfloat(scene.Load<uint>(primitiveAddress + 56u)),
+                               asfloat(scene.Load<uint>(primitiveAddress + 60u)));
+        uint3 addresses = (primitiveVertexOffset + vertexIndices) * 32u + vertexTable;
+        float2 storedBary = barycentricImage.Load(int3(pixel, 0));
+        bary = float3(storedBary, max(0.0, 1.0 - storedBary.x - storedBary.y));
+        float3 localPosition = loadPosition(scene, addresses.x, minimum, extent) * bary.x +
+                               loadPosition(scene, addresses.y, minimum, extent) * bary.y +
+                               loadPosition(scene, addresses.z, minimum, extent) * bary.z;
+        float3 localNormal = normalize(loadNormal(scene, addresses.x) * bary.x +
+                                       loadNormal(scene, addresses.y) * bary.y +
+                                       loadNormal(scene, addresses.z) * bary.z);
+        float4 localTangent = loadTangent(scene, addresses.x) * bary.x +
+                              loadTangent(scene, addresses.y) * bary.y +
+                              loadTangent(scene, addresses.z) * bary.z;
+        uv0 = loadUv(scene, addresses.x, 0u) * bary.x + loadUv(scene, addresses.y, 0u) * bary.y +
+                     loadUv(scene, addresses.z, 0u) * bary.z;
+        uv1 = loadUv(scene, addresses.x, 1u) * bary.x + loadUv(scene, addresses.y, 1u) * bary.y +
+                     loadUv(scene, addresses.z, 1u) * bary.z;
+        worldPosition = transformPoint(worldRow0, worldRow1, worldRow2, localPosition);
+        geometricNormal = transformNormal(worldRow0, worldRow1, worldRow2, localNormal);
+        normal = geometricNormal;
+        tangent = normalize(transformPoint(float4(worldRow0.xyz, 0.0), float4(worldRow1.xyz, 0.0),
+                                                  float4(worldRow2.xyz, 0.0), localTangent.xyz));
+        tangent = normalize(tangent - normal * dot(normal, tangent));
+        bitangent = cross(normal, tangent) * (localTangent.w < 0.0 ? -1.0 : 1.0);
+    }
 
     float4 baseColor = float4(1.0);
     float3 emissive = float3(0.0);
@@ -202,6 +265,12 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
         specularColor *= sampleMaterialTexture(scene, materialAddress, 11u, uv0, uv1, float4(1.0)).rgb;
     }
 
+    if (impostor)
+    {
+        baseColor = impostorAlbedo;
+        metallic = 0.0;
+        roughness = impostorRoughness;
+    }
     if ((flags & 8u) != 0u)
     {
         hdrImage[pixel] = float4(baseColor.rgb, baseColor.a);

@@ -11,6 +11,7 @@
 #define ARSENAL_INSTANCE_CULL_SLANG
 
 #include "draw_list_common.slang"
+#include "impostor_common.slang"
 
 struct FramePushData
 {
@@ -122,6 +123,7 @@ void cullMain(uint3 threadId: SV_DispatchThreadID)
     DrawParameters parameters = loadDrawParameters(pushData.frameConstantsDescriptorIndex);
     uint instanceIndex = threadId.x;
     bool visible = false;
+    bool impostorVisible = false;
     uint meshletOffset = 0u;
     uint meshletCount = 0u;
     ByteAddressBuffer scene = ResourceDescriptorHeap[pushData.sceneDescriptorIndex];
@@ -137,13 +139,34 @@ void cullMain(uint3 threadId: SV_DispatchThreadID)
         float3 extent = loadFloat3(scene, primitiveAddress + 52u);
         float3 center = transformPoint(transform, loadFloat3(scene, primitiveAddress + 40u) + extent * 0.5);
         float scale = maximumScale(transform);
+        // Far enough away, an instance with an impostor draws that instead of its meshlets. Every
+        // primitive of the instance decides from the same impostor sphere, so they agree, and
+        // only the primary one appends the impostor.
+        uint instanceFlags = scene.Load<uint>(instanceAddress + 60u);
+        bool useImpostor = false;
+        if ((instanceFlags >> kInstanceImpostorShift) != 0u && parameters.impostorPixels > 0.0)
+        {
+            Impostor impostor = loadImpostor(scene, (instanceFlags >> kInstanceImpostorShift) - 1u);
+            float3 impostorCenter = transformPoint(transform, impostor.center);
+            float impostorRadius = impostor.radius * scale;
+            float impostorDistance = length(impostorCenter - pushData.cameraPosition.xyz);
+            float impostorDiameter = 2.0 * impostorRadius * pixelsPerUnit(impostorDistance);
+            if (impostorDistance > impostorRadius * 1.5 && impostorDiameter < parameters.impostorPixels)
+            {
+                useImpostor = true;
+                impostorVisible = (instanceFlags & kInstanceImpostorPrimary) != 0u &&
+                                  impostorDiameter >= parameters.minimumPixels &&
+                                  sphereVisible(impostorCenter, impostorRadius);
+            }
+        }
         float radius = 0.5 * length(extent) * scale;
         float distance = length(center - pushData.cameraPosition.xyz);
         // Distance to the nearest point of the bounds, which bounds every triangle's error.
         float surfaceDistance = max(distance - radius, 0.0);
         float projection = pixelsPerUnit(surfaceDistance);
         bool inside = surfaceDistance <= 0.0;
-        if (sphereVisible(center, radius) && (inside || 2.0 * radius * projection >= parameters.minimumPixels))
+        if (!useImpostor && sphereVisible(center, radius) &&
+            (inside || 2.0 * radius * projection >= parameters.minimumPixels))
         {
             uint lodOffset = scene.Load<uint>(primitiveAddress + 16u);
             uint lodCount = max(scene.Load<uint>(primitiveAddress + 24u), 1u);
@@ -179,6 +202,17 @@ void cullMain(uint3 threadId: SV_DispatchThreadID)
         uint ignored;
         list.InterlockedAdd(kDrawListVisibleInstances * 4u, waveVisible, ignored);
     }
+    uint waveImpostors = WaveActiveCountBits(impostorVisible);
+    uint impostorBase = 0u;
+    if (WaveIsFirstLane() && waveImpostors != 0u)
+    {
+        list.InterlockedAdd(kDrawListImpostorRawCount * 4u, waveImpostors, impostorBase);
+        uint ignored;
+        list.InterlockedAdd(kDrawListVisibleInstances * 4u, waveImpostors, ignored);
+    }
+    uint impostorSlot = WaveReadLaneFirst(impostorBase) + WavePrefixCountBits(impostorVisible);
+    if (impostorVisible && impostorSlot < parameters.impostorCapacity)
+        list.Store(drawListImpostorAddress(parameters, impostorSlot), instanceIndex);
     base = WaveReadLaneFirst(base) + WavePrefixSum(batches);
     for (uint batch = 0u; batch < batches; ++batch)
     {
@@ -239,6 +273,10 @@ void finalizeMain()
     uint count = min(list.Load<uint>(kDrawListRawCount * 4u), parameters.drawCapacity);
     list.Store(kDrawListCount * 4u, count);
     list.Store<uint3>(kDrawListClassifyDispatch * 4u, uint3((count + 63u) / 64u, 1u, 1u));
+    uint impostors = min(list.Load<uint>(kDrawListImpostorRawCount * 4u), parameters.impostorCapacity);
+    list.Store(kDrawListImpostorCount * 4u, impostors);
+    list.Store<uint3>(kDrawListImpostorDraw * 4u,
+                      uint3((impostors + kImpostorsPerGroup - 1u) / kImpostorsPerGroup, 1u, 1u));
 }
 
 #endif
