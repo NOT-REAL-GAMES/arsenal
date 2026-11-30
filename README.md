@@ -29,8 +29,8 @@ Unsupported GPUs receive a structured capability report rather than a fallback r
 Cook packaged assets with the bounded parallel texture cooker:
 
 ```text
-build/dev/arsenal_cook model.gltf --output model.arsn
-build/dev/arsenal_cook model.gltf --output model.arsn --force --workers 8
+build/dev/arsenal_cook model.gltf --output model.arse
+build/dev/arsenal_cook model.gltf --output model.arse --force --workers 8
 ```
 
 The worker count defaults to `clamp(hardware_concurrency - 2, 2, 8)`. Source images are decoded
@@ -50,7 +50,7 @@ structures, descriptors, and the texture mip tails are resident, then optional t
 coarse-to-fine in the background. Large BLAS sets are validated and built in bounded batches;
 closing the application requests cancellation between upload and acceleration-structure batches.
 
-Version 9 `.arsn` packages use 64 KiB-aligned, independently hashed pages. BLAKE3 validation,
+Version 9 `.arse` packages use 64 KiB-aligned, independently hashed pages. BLAKE3 validation,
 platform range reads, and meshoptimizer decoding run on a bounded worker pool. GPU-ready BC4/BC5/BC7
 mips and RT geometry are uploaded through a persistent mapped staging ring in timeline-retired batches;
 foreground loads use a 64 MiB budget and automatically fall back to 8 MiB per batch during gameplay.
@@ -62,6 +62,11 @@ cluster each frame, as Nanite does: clusters whose triangles average under
 `--raster-triangle-pixels` of screen area (default 4) go to compute, the rest stay on mesh shaders,
 so a dense model and a low-poly level in one scene each get the rasterizer that suits them. The
 default `mesh` path is unchanged.
+Every frame the renderer builds its draw list on the GPU from the scene's instances, including
+`EXT_mesh_gpu_instancing` ones: instances outside the view or under `--cull-pixels` (default 2)
+are skipped, each remaining instance draws its coarsest LOD whose error projects under
+`--lod-error-pixels` (default 2), and that LOD's clusters are frustum-culled. Foliage made of
+disconnected cards gets its LODs from meshoptimizer's sloppy simplifier.
 `scripts/make_dense_spheres.py` generates the 33-million-triangle test scene used to compare them.
 
 Use F1 for the post-shading wireframe overlay and F2 to hide the environment background while

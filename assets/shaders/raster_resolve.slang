@@ -111,9 +111,9 @@ ResolveOutput fragmentMain(float4 position: SV_Position)
     uint meshletVertexTable = scene.Load<uint>(112u);
     uint meshletTriangleTable = scene.Load<uint>(120u);
     uint instanceTable = scene.Load<uint>(152u);
-    uint drawTable = scene.Load<uint>(168u);
-    uint instanceIndex = scene.Load<uint>(drawTable + drawIndex * 8u);
-    uint meshletIndex = scene.Load<uint>(drawTable + drawIndex * 8u + 4u);
+    uint2 draw = loadDraw(pushData.frameConstantsDescriptorIndex, drawIndex);
+    uint instanceIndex = draw.x;
+    uint meshletIndex = draw.y;
     uint instanceAddress = instanceTable + instanceIndex * 64u;
     float4 row0 = rasterLoadFloat4(scene, instanceAddress + 0u);
     float4 row1 = rasterLoadFloat4(scene, instanceAddress + 16u);

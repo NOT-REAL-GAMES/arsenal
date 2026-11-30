@@ -1,6 +1,8 @@
 #ifndef ARSENAL_COMPUTE_RASTER_COMMON_SLANG
 #define ARSENAL_COMPUTE_RASTER_COMMON_SLANG
 
+#include "draw_list_common.slang"
+
 // Shared by the visibility mesh shader, the compute rasterizer and the resolve pass, so all three
 // agree on which draws (meshlet placements) each rasterizer owns.
 //
@@ -33,7 +35,7 @@ struct RasterParameters
     // Draw lists written by raster_classify.slang each frame (uint words, see kRasterList*): the
     // compute rasterizer's indirect dispatch, the hardware draw count, the resolve pass's indirect
     // mesh draw, then the hardware draw indices from word kRasterListHeaderWords and the compute
-    // ones after drawCount more words.
+    // ones after kRasterListCapacity more words.
     uint drawLists;
     float trianglePixels;
 };
@@ -42,6 +44,8 @@ static const uint kRasterListComputeDispatch = 0u; // x, y, z
 static const uint kRasterListHardwareCount = 3u;
 static const uint kRasterListResolveDraw = 4u;     // x, y, z: x = 1 when the compute list is non-empty
 static const uint kRasterListHeaderWords = 8u;
+// Draws each list holds: the draw list's capacity (kRasterListCapacity in vulkan_context.cpp).
+static const uint kRasterListCapacity = 1u << 24u;
 
 // FrameConstants.rasterParameters sits at byte 240 and rasterParameters2 at 256 (vulkan_context.hpp).
 RasterParameters loadRasterParameters(uint frameConstantsDescriptorIndex)
@@ -70,27 +74,22 @@ float4 rasterLoadFloat4(ByteAddressBuffer scene, uint address)
                   asfloat(scene.Load<uint>(address + 8u)), asfloat(scene.Load<uint>(address + 12u)));
 }
 
-// Which rasterizer owns a draw. Draws the visibility pass never shows (coarser LODs, blended or
-// transmissive materials) are skipped by the compute rasterizer and left to the mesh shader,
-// which already drops or discards them.
-uint classifyDraw(ByteAddressBuffer scene, uint drawIndex, RasterParameters parameters, float3 eye,
-                  float tanHalfFov, uint outputHeight)
+// Which rasterizer owns a draw. Blended, transmissive and alpha-tested materials stay on the
+// mesh shader, which drops or discards them.
+uint classifyDraw(ByteAddressBuffer scene, uint frameConstantsDescriptorIndex, uint drawIndex,
+                  RasterParameters parameters, float3 eye, float tanHalfFov, uint outputHeight)
 {
     if (parameters.mode == kRasterModeMesh || drawIndex >= kRasterMaxDraws)
     {
         return kDrawHardware;
     }
     uint instanceTable = scene.Load<uint>(152u);
-    uint drawTable = scene.Load<uint>(168u);
     uint meshletTable = scene.Load<uint>(104u);
     uint primitiveTable = scene.Load<uint>(72u);
-    uint instanceIndex = scene.Load<uint>(drawTable + drawIndex * 8u);
-    uint meshletIndex = scene.Load<uint>(drawTable + drawIndex * 8u + 4u);
+    uint2 draw = loadDraw(frameConstantsDescriptorIndex, drawIndex);
+    uint instanceIndex = draw.x;
+    uint meshletIndex = draw.y;
     uint meshletAddress = meshletTable + meshletIndex * 80u;
-    if (scene.Load<uint>(meshletAddress + 28u) != 0u)
-    {
-        return kDrawSkipped;
-    }
     uint primitiveIndex = scene.Load<uint>(meshletAddress + 24u);
     uint materialIndex = scene.Load<uint>(primitiveTable + primitiveIndex * 64u + 28u);
     if (materialIndex < scene.Load<uint>(128u))

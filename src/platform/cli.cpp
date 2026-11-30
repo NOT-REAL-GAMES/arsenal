@@ -90,6 +90,24 @@ std::expected<CommandLineOptions, std::string> parseCommandLine(int argc, char**
             } else {
                 return std::unexpected("--raster expects mesh, compute, or hybrid");
             }
+        } else if (argument == "--lod-error-pixels") {
+            const auto value = requireFloat(argument);
+            if (!value) {
+                return std::unexpected(value.error());
+            }
+            if (*value <= 0.0F) {
+                return std::unexpected("--lod-error-pixels must be positive");
+            }
+            options.raster.lodErrorPixels = *value;
+        } else if (argument == "--cull-pixels") {
+            const auto value = requireFloat(argument);
+            if (!value) {
+                return std::unexpected(value.error());
+            }
+            if (*value < 0.0F) {
+                return std::unexpected("--cull-pixels must not be negative");
+            }
+            options.raster.cullPixels = *value;
         } else if (argument == "--raster-triangle-pixels") {
             const auto value = requireFloat(argument);
             if (!value) {
@@ -216,6 +234,10 @@ Usage: arsenal [options]
   --raster mesh|compute|hybrid
                           Visibility rasterizer: mesh shaders (default), a compute
                           rasterizer for opaque draws, or compute for small clusters only
+  --lod-error-pixels E    Draw each instance's coarsest LOD whose error projects under E
+                          pixels (default 2)
+  --cull-pixels P         Skip instances whose bounds project under P pixels across
+                          (default 2; 0 keeps all)
   --raster-triangle-pixels A
                           Hybrid: clusters whose triangles average under A pixels of
                           area use compute (default 4)

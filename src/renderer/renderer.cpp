@@ -80,7 +80,7 @@ prepareScenePath(const std::filesystem::path& path) {
     PreparedScenePath result{source, true};
     if (extension == ".gltf" || extension == ".glb") {
         const std::filesystem::path cache =
-            source.parent_path() / ".arsenal-cache" / (source.filename().string() + ".arsn");
+            source.parent_path() / ".arsenal-cache" / (source.filename().string() + ".arse");
         auto cooked = assets::cookGltf(source, cache);
         if (!cooked) {
             return std::unexpected(
@@ -90,6 +90,11 @@ prepareScenePath(const std::filesystem::path& path) {
         result.cacheHit = cooked->cacheHit;
         spdlog::info("{} scene cache {}", cooked->cacheHit ? "Using" : "Built", cache.string());
     } else if (extension == ".arsn") {
+        // The old extension: every .arsn predates the instanced mesh format, so it cannot load.
+        return std::unexpected(RendererError{RendererErrorCode::AssetFailure,
+                                             ".arsn packages are from an older Arsenal; cook the source "
+                                             "glTF again to a .arse package"});
+    } else if (extension == ".arse") {
         auto cache = assets::inspect(source);
         if (!cache) {
             return std::unexpected(RendererError{RendererErrorCode::AssetFailure,
@@ -110,7 +115,7 @@ prepareScenePath(const std::filesystem::path& path) {
         }
     } else {
         return std::unexpected(
-            RendererError{RendererErrorCode::AssetFailure, "scene must be .gltf, .glb, or .arsn"});
+            RendererError{RendererErrorCode::AssetFailure, "scene must be .gltf, .glb, or .arse"});
     }
     return result;
 }

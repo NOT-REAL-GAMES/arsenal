@@ -75,8 +75,14 @@ struct FrameConstants {
     std::array<std::uint32_t, 4> rasterParameters{};
     // Hybrid triangle-size threshold in pixels (float bits), unused, unused, unused.
     std::array<std::uint32_t, 4> rasterParameters2{};
+    // Per-frame draw list (draw_list_common.slang reads byte 272): its descriptor, batch
+    // capacity, draw capacity, LOD error in pixels (float bits).
+    std::array<std::uint32_t, 4> drawParameters{};
+    // Instance count, minimum projected instance size in pixels (float bits), unused, unused.
+    std::array<std::uint32_t, 4> drawParameters2{};
 };
-static_assert(sizeof(FrameConstants) == 272);
+static_assert(sizeof(FrameConstants) == 304);
+static_assert(offsetof(FrameConstants, drawParameters) == 272);
 static_assert(offsetof(FrameConstants, rasterParameters) == 240);
 static_assert(offsetof(FrameConstants, giConstants) == 144);
 static_assert(offsetof(FrameConstants, giParameters) == 160);
@@ -136,6 +142,8 @@ struct SceneBinding {
     std::uint32_t tlasInstanceCount{};
     std::uint32_t transparentSortDescriptorIndex{};
     std::uint32_t meshletCount{};
+    // Cooked instances, each a candidate for the per-frame draw list.
+    std::uint32_t instanceCount{};
     // LOD-0 meshlets with alpha-blended or transmissive materials, found at upload.
     std::uint32_t transparentDrawCount{};
     VkBuffer transparentSortBuffer{VK_NULL_HANDLE};
@@ -331,6 +339,7 @@ class VulkanContext {
         HeapAllocation descriptor;
         std::uint32_t descriptorIndex{};
         std::uint32_t meshletCount{};
+        std::uint32_t instanceCount{};
         std::array<float, 3> center{};
         std::array<float, 3> halfExtent{};
         std::vector<GpuTexture> textures;
@@ -496,8 +505,18 @@ class VulkanContext {
     // shared by both frames in flight (queue order plus barriers serialize its use).
     GiBuffer rasterVisibility_;
     // Per-frame hardware and compute draw lists (raster_classify.slang), sized for
-    // kRasterListCapacity draws; scenes with more draws stay on the mesh-shader path.
+    // kRasterListCapacity draws, the draw list's capacity.
     GiBuffer rasterDrawLists_;
+    // This frame's culled, LOD-selected draws (instance_cull.slang), shared by both frames in
+    // flight like the buffers above. Allocated whatever the raster mode.
+    GiBuffer drawList_;
+    // Host copies of each frame slot's draw-list header, for the benchmark statistics.
+    GiBuffer drawStats_;
+    // Last read: instances that passed culling, cluster batches, meshlet draws (before clamping).
+    std::array<std::uint32_t, 3> drawListStats_{};
+    VkShaderEXT instanceCullShader_{VK_NULL_HANDLE};
+    VkShaderEXT drawExpandShader_{VK_NULL_HANDLE};
+    VkShaderEXT drawFinalizeShader_{VK_NULL_HANDLE};
     VkShaderEXT rasterClassifyShader_{VK_NULL_HANDLE};
     VkShaderEXT rasterResolveMeshShader_{VK_NULL_HANDLE};
     // False until the freshly created 64-bit buffer has been zeroed once.

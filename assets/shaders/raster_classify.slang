@@ -1,7 +1,7 @@
-// Bins every draw for compute and hybrid rasterization (Nanite's split, without its culling):
-// one thread per draw appends it to the hardware list, the compute list, or neither (coarser LODs,
-// which the visibility pass does not draw yet). The task shader draws the hardware list and the
-// compute rasterizer is dispatched indirectly over the compute list.
+// Bins this frame's draws (instance_cull.slang) for compute and hybrid rasterization (Nanite's
+// split): one thread per draw appends it to the hardware list or the compute list. The task
+// shader draws the hardware list and the compute rasterizer is dispatched indirectly over the
+// compute list. Dispatched indirectly over the draw count.
 
 #include "compute_raster_common.slang"
 
@@ -50,9 +50,10 @@ void main(uint3 threadId: SV_DispatchThreadID)
     ByteAddressBuffer scene = ResourceDescriptorHeap[pushData.sceneDescriptorIndex];
     RasterParameters parameters = loadRasterParameters(pushData.frameConstantsDescriptorIndex);
     RWByteAddressBuffer lists = ResourceDescriptorHeap[parameters.drawLists];
-    uint kind = drawIndex < pushData.meshletCount
-                    ? classifyDraw(scene, drawIndex, parameters, pushData.cameraPosition.xyz,
-                                   pushData.cameraUpTan.w, pushData.outputHeight)
+    uint drawCount = drawListCount(pushData.frameConstantsDescriptorIndex);
+    uint kind = drawIndex < drawCount
+                    ? classifyDraw(scene, pushData.frameConstantsDescriptorIndex, drawIndex, parameters,
+                                   pushData.cameraPosition.xyz, pushData.cameraUpTan.w, pushData.outputHeight)
                     : kDrawSkipped;
     // One atomic per wave and list: the lanes take consecutive slots after it.
     bool hardware = kind == kDrawHardware;
@@ -83,6 +84,6 @@ void main(uint3 threadId: SV_DispatchThreadID)
     else if (compute)
     {
         uint slot = computeBase + WavePrefixCountBits(compute);
-        lists.Store((kRasterListHeaderWords + pushData.meshletCount + slot) * 4u, drawIndex);
+        lists.Store((kRasterListHeaderWords + kRasterListCapacity + slot) * 4u, drawIndex);
     }
 }

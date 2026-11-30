@@ -146,7 +146,7 @@ TEST_CASE("glTF cooker emits quantized meshlet cache", "[gltf-cooker]") {
     std::error_code error;
     std::filesystem::remove_all(directory, error);
     writeTriangleScene(directory);
-    const std::filesystem::path output = directory / "scene.arsn";
+    const std::filesystem::path output = directory / "scene.arse";
 
     const auto result = arsenal::assets::cookGltf(directory / "scene.gltf", output, {.force = true});
     REQUIRE(result.has_value());
@@ -343,7 +343,7 @@ TEST_CASE("GLB cooker embeds buffer-view images", "[gltf-cooker][glb]") {
     std::filesystem::remove_all(directory, error);
     std::filesystem::create_directories(directory);
     const std::filesystem::path input = directory / "embedded.glb";
-    const std::filesystem::path output = directory / "embedded.arsn";
+    const std::filesystem::path output = directory / "embedded.arse";
     writeTexturedGlb(input);
 
     const auto cooked = arsenal::assets::cookGltf(input, output, {.force = true});
@@ -402,8 +402,81 @@ TEST_CASE("glTF cooker rejects material UV sets above one", "[gltf-cooker][mater
     rewritten << json;
     rewritten.close();
 
-    const auto cooked = arsenal::assets::cookGltf(input, directory / "scene.arsn", {.force = true});
+    const auto cooked = arsenal::assets::cookGltf(input, directory / "scene.arse", {.force = true});
     REQUIRE_FALSE(cooked.has_value());
     CHECK(cooked.error().find("TEXCOORD_2") != std::string::npos);
     std::filesystem::remove_all(directory, error);
+}
+
+TEST_CASE("glTF cooker expands EXT_mesh_gpu_instancing", "[gltf-cooker][instancing]") {
+    const std::filesystem::path directory =
+        std::filesystem::temp_directory_path() / "arsenal_gltf_instancing_test";
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+    std::filesystem::create_directories(directory);
+    const std::array<float, 9> positions{-1.0F, -1.0F, 0.0F, 1.0F, -1.0F, 0.0F, 0.0F, 1.0F, 0.0F};
+    const std::array<std::uint16_t, 4> indices{0, 1, 2, 0};
+    const std::array<float, 9> translations{0.0F, 0.0F, 0.0F, 5.0F, 0.0F, 0.0F, 0.0F, 2.0F, 7.0F};
+    {
+        std::ofstream binary(directory / "instanced.bin", std::ios::binary | std::ios::trunc);
+        binary.write(reinterpret_cast<const char*>(positions.data()), sizeof(positions));
+        binary.write(reinterpret_cast<const char*>(indices.data()), sizeof(indices));
+        binary.write(reinterpret_cast<const char*>(translations.data()), sizeof(translations));
+        REQUIRE(binary.good());
+        std::ofstream gltf(directory / "instanced.gltf", std::ios::binary | std::ios::trunc);
+        gltf << R"({
+  "asset": {"version": "2.0"},
+  "extensionsUsed": ["EXT_mesh_gpu_instancing"],
+  "buffers": [{"uri": "instanced.bin", "byteLength": 80}],
+  "bufferViews": [
+    {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+    {"buffer": 0, "byteOffset": 36, "byteLength": 6},
+    {"buffer": 0, "byteOffset": 44, "byteLength": 36}
+  ],
+  "accessors": [
+    {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [-1, -1, 0], "max": [1, 1, 0]},
+    {"bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR"},
+    {"bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC3"}
+  ],
+  "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
+  "nodes": [
+    {"mesh": 0},
+    {"mesh": 0, "extensions": {"EXT_mesh_gpu_instancing": {"attributes": {"TRANSLATION": 2}}}}
+  ],
+  "scenes": [{"nodes": [0, 1]}],
+  "scene": 0
+})";
+        REQUIRE(gltf.good());
+    }
+
+    const std::filesystem::path output = directory / "instanced.arse";
+    const auto result = arsenal::assets::cookGltf(directory / "instanced.gltf", output, {.force = true});
+    REQUIRE(result.has_value());
+    const auto cache = arsenal::assets::inspect(output);
+    REQUIRE(cache.has_value());
+    const auto meshes = std::ranges::find(cache->chunks, arsenal::assets::ChunkType::Meshes,
+                                          &arsenal::assets::CacheChunk::type);
+    REQUIRE(meshes != cache->chunks.end());
+    std::ifstream stream(output, std::ios::binary);
+    stream.seekg(static_cast<std::streamoff>(meshes->offset));
+    arsenal::assets::CookedMeshHeader header;
+    stream.read(reinterpret_cast<char*>(&header), sizeof(header));
+    REQUIRE(stream.good());
+    // One plain node and three GPU instances; only the plain node keeps static draws.
+    REQUIRE(header.instanceCount == 4);
+    CHECK(header.drawCount == 1);
+
+    std::vector<arsenal::assets::CookedInstance> instances(4);
+    stream.seekg(static_cast<std::streamoff>(meshes->offset + header.instanceOffset));
+    stream.read(reinterpret_cast<char*>(instances.data()),
+                static_cast<std::streamsize>(instances.size() * sizeof(arsenal::assets::CookedInstance)));
+    REQUIRE(stream.good());
+    CHECK(instances[0].flags == 0);
+    for (std::size_t index = 1; index < instances.size(); ++index) {
+        CHECK(instances[index].flags == arsenal::assets::kCookedInstanceGpuInstanced);
+    }
+    // glTF (x, y, z) lands at Arsenal's Z-up (x, -z, y).
+    CHECK(instances[2].worldRow0[3] == 5.0F);
+    CHECK(instances[3].worldRow1[3] == -7.0F);
+    CHECK(instances[3].worldRow2[3] == 2.0F);
 }

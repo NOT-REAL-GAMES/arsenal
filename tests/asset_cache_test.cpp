@@ -13,7 +13,7 @@ TEST_CASE("asset cache round trips deterministic metadata", "[asset-cache]") {
     const std::array payload{std::byte{0x01}, std::byte{0x02}, std::byte{0x03}, std::byte{0x04},
                              std::byte{0x05}};
     const auto sourceHash = arsenal::assets::digest(payload);
-    const auto path = std::filesystem::temp_directory_path() / "arsenal_asset_cache_test.arsn";
+    const auto path = std::filesystem::temp_directory_path() / "arsenal_asset_cache_test.arse";
 
     const auto written =
         arsenal::assets::writeSingleChunk(path, arsenal::assets::ChunkType::SourceGltf, payload, sourceHash);
@@ -64,7 +64,7 @@ TEST_CASE("large assets split into aligned pages and load concurrently", "[asset
                                       geometry},
     };
     payloads[1].assetId = 42;
-    const auto path = std::filesystem::temp_directory_path() / "arsenal_paged_asset_test.arsn";
+    const auto path = std::filesystem::temp_directory_path() / "arsenal_paged_asset_test.arse";
     REQUIRE(arsenal::assets::write(path, payloads, arsenal::assets::digest(manifest)).has_value());
 
     const auto cache = arsenal::assets::inspect(path);
@@ -99,7 +99,7 @@ TEST_CASE("cache manifests preserve page dependencies", "[asset-cache][streaming
                                       static_cast<std::uint32_t>(arsenal::assets::PageFlags::Optional), second},
     };
     payloads[1].dependencies = dependencies;
-    const auto path = std::filesystem::temp_directory_path() / "arsenal_page_dependencies_test.arsn";
+    const auto path = std::filesystem::temp_directory_path() / "arsenal_page_dependencies_test.arse";
     REQUIRE(arsenal::assets::write(path, payloads, arsenal::assets::digest(first)).has_value());
 
     const auto cache = arsenal::assets::inspect(path);
@@ -114,7 +114,7 @@ TEST_CASE("cache manifests preserve page dependencies", "[asset-cache][streaming
 
 TEST_CASE("truncated cache pages fail without unchecked reads", "[asset-cache][streaming]") {
     std::vector<std::byte> payload(4096, std::byte{0x5a});
-    const auto path = std::filesystem::temp_directory_path() / "arsenal_truncated_page_test.arsn";
+    const auto path = std::filesystem::temp_directory_path() / "arsenal_truncated_page_test.arse";
     REQUIRE(arsenal::assets::writeSingleChunk(path, arsenal::assets::ChunkType::Textures,
                                                payload, arsenal::assets::digest(payload))
                 .has_value());
@@ -131,7 +131,7 @@ TEST_CASE("truncated cache pages fail without unchecked reads", "[asset-cache][s
 
 TEST_CASE("page workers reject unknown codecs", "[asset-cache][streaming]") {
     const std::array payload{std::byte{0x10}, std::byte{0x20}, std::byte{0x30}};
-    const auto path = std::filesystem::temp_directory_path() / "arsenal_unknown_codec_test.arsn";
+    const auto path = std::filesystem::temp_directory_path() / "arsenal_unknown_codec_test.arse";
     REQUIRE(arsenal::assets::writeSingleChunk(path, arsenal::assets::ChunkType::Meshes,
                                                payload, arsenal::assets::digest(payload))
                 .has_value());
@@ -158,7 +158,7 @@ TEST_CASE("cancelling a page reader resolves every queued request", "[asset-cach
                               payload);
         payloads.back().assetId = index + 1U;
     }
-    const auto path = std::filesystem::temp_directory_path() / "arsenal_cancel_page_test.arsn";
+    const auto path = std::filesystem::temp_directory_path() / "arsenal_cancel_page_test.arse";
     REQUIRE(arsenal::assets::write(path, payloads, arsenal::assets::digest(payload)).has_value());
     const auto cache = arsenal::assets::inspect(path);
     REQUIRE(cache.has_value());

@@ -15,7 +15,7 @@ struct CookOptions {
     std::uint32_t workerThreads{};
     std::uint32_t maximumMeshletVertices{64};
     std::uint32_t maximumMeshletTriangles{124};
-    std::uint32_t maximumLods{4};
+    std::uint32_t maximumLods{6};
 };
 
 struct CookResult {

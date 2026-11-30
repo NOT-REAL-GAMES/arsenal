@@ -100,6 +100,17 @@ TEST_CASE("renderer CLI selects the visibility rasterizer", "[cli]") {
     CHECK(hybrid->raster.clusterPixels == 48.0F);
     CHECK(hybrid->raster.trianglePixels == 2.5F);
 
+    const char* culling[] = {"arsenal", "--lod-error-pixels", "0.5", "--cull-pixels", "0"};
+    auto culled = arsenal::platform::parseCommandLine(static_cast<int>(std::size(culling)),
+                                                      const_cast<char**>(culling));
+    REQUIRE(culled.has_value());
+    CHECK(culled->raster.lodErrorPixels == 0.5F);
+    CHECK(culled->raster.cullPixels == 0.0F);
+    const char* zeroError[] = {"arsenal", "--lod-error-pixels", "0"};
+    CHECK_FALSE(arsenal::platform::parseCommandLine(static_cast<int>(std::size(zeroError)),
+                                                    const_cast<char**>(zeroError))
+                    .has_value());
+
     const char* unknown[] = {"arsenal", "--raster", "software"};
     CHECK_FALSE(arsenal::platform::parseCommandLine(static_cast<int>(std::size(unknown)),
                                                     const_cast<char**>(unknown))

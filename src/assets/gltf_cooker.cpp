@@ -605,19 +605,29 @@ appendPrimitive(GeometryData& geometry, const fastgltf::Asset& asset, const fast
     }
     const std::size_t baseIndexCount = indices.size();
     std::size_t previousIndexCount = baseIndexCount;
+    // LOD errors are stored in the primitive's own units, so the renderer can project them.
+    const float errorScale = meshopt_simplifyScale(&positions.front().x, positions.size(), sizeof(Vec3));
     for (std::uint32_t level = 1; level < options.maximumLods && previousIndexCount > 3; ++level) {
-        const std::size_t target = std::max<std::size_t>(3, ((baseIndexCount >> level) / 3) * 3);
+        // Each level aims for a quarter of the previous one's triangles.
+        const std::size_t target = std::max<std::size_t>(3, ((baseIndexCount >> (2U * level)) / 3) * 3);
         std::vector<std::uint32_t> simplified(baseIndexCount);
         float error{};
-        const std::size_t count = meshopt_simplify(simplified.data(), indices.data(), indices.size(),
-                                                   &positions.front().x, positions.size(), sizeof(Vec3),
-                                                   target, 0.01F, meshopt_SimplifyLockBorder, &error);
+        std::size_t count = meshopt_simplify(simplified.data(), indices.data(), indices.size(),
+                                             &positions.front().x, positions.size(), sizeof(Vec3), target,
+                                             0.05F, meshopt_SimplifyLockBorder, &error);
+        // Foliage cards and other open, disconnected surfaces are all border, which the
+        // topology-preserving simplifier must keep; drop whole triangles for them instead.
+        if (count < 3 || count > previousIndexCount * 3 / 4) {
+            count = meshopt_simplifySloppy(simplified.data(), indices.data(), indices.size(),
+                                           &positions.front().x, positions.size(), sizeof(Vec3), target,
+                                           0.05F, &error);
+        }
         if (count < 3 || count >= previousIndexCount) {
             break;
         }
         simplified.resize(count);
-        if (auto result = appendLod(geometry, positions, std::move(simplified), error, cookedPrimitiveIndex,
-                                    level, options);
+        if (auto result = appendLod(geometry, positions, std::move(simplified), error * errorScale,
+                                    cookedPrimitiveIndex, level, options);
             !result) {
             return result;
         }
@@ -679,33 +689,83 @@ using Matrix4 = std::array<float, 16>;
     return output;
 }
 
-[[nodiscard]] Matrix4 nodeMatrix(const fastgltf::Node& node) {
-    const auto& transform = std::get<fastgltf::TRS>(node.transform);
-    const float x = transform.rotation[0];
-    const float y = transform.rotation[1];
-    const float z = transform.rotation[2];
-    const float w = transform.rotation[3];
-    const float sx = transform.scale[0];
-    const float sy = transform.scale[1];
-    const float sz = transform.scale[2];
+// rotation is a unit quaternion (x, y, z, w).
+[[nodiscard]] Matrix4 trsMatrix(const fastgltf::math::fvec3& translation,
+                                const fastgltf::math::fvec4& rotation, const fastgltf::math::fvec3& scale) {
+    const float x = rotation[0];
+    const float y = rotation[1];
+    const float z = rotation[2];
+    const float w = rotation[3];
+    const float sx = scale[0];
+    const float sy = scale[1];
+    const float sz = scale[2];
     return {
         (1.0F - 2.0F * (y * y + z * z)) * sx,
         (2.0F * (x * y - z * w)) * sy,
         (2.0F * (x * z + y * w)) * sz,
-        transform.translation[0],
+        translation[0],
         (2.0F * (x * y + z * w)) * sx,
         (1.0F - 2.0F * (x * x + z * z)) * sy,
         (2.0F * (y * z - x * w)) * sz,
-        transform.translation[1],
+        translation[1],
         (2.0F * (x * z - y * w)) * sx,
         (2.0F * (y * z + x * w)) * sy,
         (1.0F - 2.0F * (x * x + y * y)) * sz,
-        transform.translation[2],
+        translation[2],
         0.0F,
         0.0F,
         0.0F,
         1.0F,
     };
+}
+
+[[nodiscard]] Matrix4 nodeMatrix(const fastgltf::Node& node) {
+    const auto& transform = std::get<fastgltf::TRS>(node.transform);
+    const fastgltf::math::fvec4 rotation(transform.rotation[0], transform.rotation[1], transform.rotation[2],
+                                         transform.rotation[3]);
+    return trsMatrix(transform.translation, rotation, transform.scale);
+}
+
+// EXT_mesh_gpu_instancing: one local transform per instance, applied after the node's own.
+// Empty when the node is not instanced.
+[[nodiscard]] std::vector<Matrix4> nodeInstanceMatrices(const fastgltf::Asset& asset,
+                                                        const fastgltf::Node& node) {
+    std::vector<Matrix4> matrices;
+    if (node.instancingAttributes.empty()) {
+        return matrices;
+    }
+    std::size_t count = std::numeric_limits<std::size_t>::max();
+    for (const fastgltf::Attribute& attribute : node.instancingAttributes) {
+        if (attribute.accessorIndex < asset.accessors.size()) {
+            count = std::min(count, asset.accessors[attribute.accessorIndex].count);
+        }
+    }
+    if (count == std::numeric_limits<std::size_t>::max()) {
+        return matrices;
+    }
+    std::vector<fastgltf::math::fvec3> translations(count, fastgltf::math::fvec3(0.0F));
+    std::vector<fastgltf::math::fvec4> rotations(count, fastgltf::math::fvec4(0.0F, 0.0F, 0.0F, 1.0F));
+    std::vector<fastgltf::math::fvec3> scales(count, fastgltf::math::fvec3(1.0F));
+    const auto read = [&]<typename T>(std::string_view name, std::vector<T>& output) {
+        const auto found = node.findInstancingAttribute(name);
+        if (found == node.instancingAttributes.cend() || found->accessorIndex >= asset.accessors.size()) {
+            return;
+        }
+        fastgltf::iterateAccessorWithIndex<T>(asset, asset.accessors[found->accessorIndex],
+                                              [&](const T& value, std::size_t index) {
+                                                  if (index < output.size()) {
+                                                      output[index] = value;
+                                                  }
+                                              });
+    };
+    read("TRANSLATION", translations);
+    read("ROTATION", rotations);
+    read("SCALE", scales);
+    matrices.reserve(count);
+    for (std::size_t index = 0; index < count; ++index) {
+        matrices.push_back(trsMatrix(translations[index], rotations[index], scales[index]));
+    }
+    return matrices;
 }
 
 struct InstanceData {
@@ -752,24 +812,44 @@ struct InstanceData {
         const fastgltf::Node& node = asset.nodes[nodeIndex];
         const Matrix4 world = multiplyMatrix(parent, nodeMatrix(node));
         if (node.meshIndex) {
+            std::vector<std::uint32_t> primitives;
             for (std::size_t primitiveIndex = 0; primitiveIndex < geometry.primitives.size();
                  ++primitiveIndex) {
                 const CookedPrimitive& primitive = geometry.primitives[primitiveIndex];
-                if (primitive.meshIndex != *node.meshIndex || primitive.lodCount == 0) {
-                    continue;
+                if (primitive.meshIndex == *node.meshIndex && primitive.lodCount != 0) {
+                    primitives.push_back(static_cast<std::uint32_t>(primitiveIndex));
                 }
-                const CookedLod& lod = geometry.lods[primitive.lodOffset];
-                CookedInstance instance;
-                std::copy_n(world.begin(), 4, instance.worldRow0.begin());
-                std::copy_n(world.begin() + 4, 4, instance.worldRow1.begin());
-                std::copy_n(world.begin() + 8, 4, instance.worldRow2.begin());
-                instance.primitiveIndex = static_cast<std::uint32_t>(primitiveIndex);
-                instance.meshletOffset = static_cast<std::uint32_t>(lod.meshletOffset);
-                instance.meshletCount = lod.meshletCount;
-                const std::uint32_t instanceIndex = static_cast<std::uint32_t>(result.instances.size());
-                result.instances.push_back(instance);
-                for (std::uint32_t meshlet = 0; meshlet < lod.meshletCount; ++meshlet) {
-                    result.draws.push_back({instanceIndex, instance.meshletOffset + meshlet});
+            }
+            const auto addInstance = [&](const Matrix4& transform, bool instanced) {
+                for (const std::uint32_t primitiveIndex : primitives) {
+                    const CookedLod& lod = geometry.lods[geometry.primitives[primitiveIndex].lodOffset];
+                    CookedInstance instance;
+                    std::copy_n(transform.begin(), 4, instance.worldRow0.begin());
+                    std::copy_n(transform.begin() + 4, 4, instance.worldRow1.begin());
+                    std::copy_n(transform.begin() + 8, 4, instance.worldRow2.begin());
+                    instance.primitiveIndex = primitiveIndex;
+                    instance.meshletOffset = static_cast<std::uint32_t>(lod.meshletOffset);
+                    instance.meshletCount = lod.meshletCount;
+                    instance.flags = instanced ? kCookedInstanceGpuInstanced : 0U;
+                    const std::uint32_t instanceIndex = static_cast<std::uint32_t>(result.instances.size());
+                    result.instances.push_back(instance);
+                    // The renderer builds its per-frame draw list from the instances on the GPU;
+                    // this static list only serves the CPU-side transparent-draw scan, so GPU
+                    // instances (millions of them) stay out of it.
+                    if (!instanced) {
+                        for (std::uint32_t meshlet = 0; meshlet < lod.meshletCount; ++meshlet) {
+                            result.draws.push_back({instanceIndex, instance.meshletOffset + meshlet});
+                        }
+                    }
+                }
+            };
+            const std::vector<Matrix4> instances = nodeInstanceMatrices(asset, node);
+            if (instances.empty()) {
+                addInstance(world, false);
+            } else {
+                result.instances.reserve(result.instances.size() + instances.size() * primitives.size());
+                for (const Matrix4& local : instances) {
+                    addInstance(multiplyMatrix(world, local), true);
                 }
             }
         }
@@ -1395,7 +1475,8 @@ std::expected<CookResult, std::string> cookGltf(const std::filesystem::path& inp
         fastgltf::Extensions::KHR_lights_punctual | fastgltf::Extensions::KHR_materials_specular |
         fastgltf::Extensions::KHR_materials_ior | fastgltf::Extensions::KHR_materials_volume |
         fastgltf::Extensions::KHR_materials_transmission | fastgltf::Extensions::KHR_materials_clearcoat |
-        fastgltf::Extensions::KHR_materials_emissive_strength | fastgltf::Extensions::KHR_materials_unlit;
+        fastgltf::Extensions::KHR_materials_emissive_strength | fastgltf::Extensions::KHR_materials_unlit |
+        fastgltf::Extensions::EXT_mesh_gpu_instancing;
     fastgltf::Parser parser(extensions);
     constexpr fastgltf::Options parseOptions =
         fastgltf::Options::LoadExternalBuffers | fastgltf::Options::LoadExternalImages |

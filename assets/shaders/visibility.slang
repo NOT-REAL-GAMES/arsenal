@@ -1,4 +1,5 @@
 #include "compute_raster_common.slang"
+#include "draw_list_common.slang"
 
 struct VisibilityVertex
 {
@@ -10,8 +11,13 @@ struct VisibilityVertex
 
 struct VisibilityPayload
 {
-    uint unused;
+    // First draw (or hardware-list slot) of this task group's mesh groups.
+    uint base;
 };
+
+// Mesh groups one task group launches; the CPU launches enough task groups to cover the draw
+// list's capacity (maxMeshWorkGroupTotalCount is 2^22 on current GPUs).
+static const uint kVisibilityDrawsPerTask = 1u << 22u;
 
 struct VisibilityPrimitive
 {
@@ -56,24 +62,26 @@ FramePushData pushData;
 
 [shader("amplification")]
 [numthreads(1, 1, 1)]
-void taskMain(uint threadIndex : SV_GroupIndex)
+void taskMain(uint threadIndex : SV_GroupIndex, uint3 groupId : SV_GroupID)
 {
     VisibilityPayload payload;
-    payload.unused = 0;
+    payload.base = groupId.x * kVisibilityDrawsPerTask;
     if (threadIndex == 0)
     {
-        uint meshletCount = pushData.renderScene != 0 ? pushData.meshletCount : 1;
+        uint drawCount = groupId.x == 0u ? 1u : 0u;
         if (pushData.renderScene != 0)
         {
+            drawCount = drawListCount(pushData.frameConstantsDescriptorIndex);
             // Compute and hybrid modes draw only the hardware list raster_classify.slang built.
             RasterParameters raster = loadRasterParameters(pushData.frameConstantsDescriptorIndex);
             if (raster.mode != kRasterModeMesh)
             {
                 ByteAddressBuffer lists = ResourceDescriptorHeap[raster.drawLists];
-                meshletCount = lists.Load<uint>(kRasterListHardwareCount * 4u);
+                drawCount = lists.Load<uint>(kRasterListHardwareCount * 4u);
             }
+            drawCount = drawCount > payload.base ? min(drawCount - payload.base, kVisibilityDrawsPerTask) : 0u;
         }
-        DispatchMesh(meshletCount, 1, 1, payload);
+        DispatchMesh(drawCount, 1, 1, payload);
     }
 }
 
@@ -141,17 +149,16 @@ void meshMain(
     uint meshletVertexTable = scene.Load<uint>(112);
     uint meshletTriangleTable = scene.Load<uint>(120);
     uint instanceTable = scene.Load<uint>(152);
-    uint drawTable = scene.Load<uint>(168);
-    uint drawIndex = groupId.x;
+    uint drawIndex = payload.base + groupId.x;
     RasterParameters raster = loadRasterParameters(pushData.frameConstantsDescriptorIndex);
     if (raster.mode != kRasterModeMesh)
     {
         ByteAddressBuffer lists = ResourceDescriptorHeap[raster.drawLists];
-        drawIndex = lists.Load<uint>((kRasterListHeaderWords + groupId.x) * 4u);
+        drawIndex = lists.Load<uint>((kRasterListHeaderWords + drawIndex) * 4u);
     }
-    uint drawAddress = drawTable + drawIndex * 8u;
-    uint instanceIndex = scene.Load<uint>(drawAddress + 0u);
-    uint meshletIndex = scene.Load<uint>(drawAddress + 4u);
+    uint2 draw = loadDraw(pushData.frameConstantsDescriptorIndex, drawIndex);
+    uint instanceIndex = draw.x;
+    uint meshletIndex = draw.y;
     uint instanceAddress = instanceTable + instanceIndex * 64u;
     float4 worldRow0 = float4(
         asfloat(scene.Load<uint>(instanceAddress + 0u)),
@@ -174,12 +181,6 @@ void meshMain(
     uint vertexCount = scene.Load<uint>(meshletAddress + 16u);
     uint triangleCount = scene.Load<uint>(meshletAddress + 20u);
     uint primitiveIndex = scene.Load<uint>(meshletAddress + 24u);
-    uint lodLevel = scene.Load<uint>(meshletAddress + 28u);
-    if (lodLevel != 0)
-    {
-        SetMeshOutputCounts(0, 0);
-        return;
-    }
 
     SetMeshOutputCounts(vertexCount, triangleCount);
     uint primitiveAddress = primitiveTable + primitiveIndex * 64u;

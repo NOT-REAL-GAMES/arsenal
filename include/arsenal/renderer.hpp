@@ -142,6 +142,10 @@ struct RasterConfig {
     // area and its bounds span under clusterPixels.
     float trianglePixels{4.0F};
     float clusterPixels{128.0F};
+    // Every frame each instance draws its coarsest LOD whose simplification error projects to at
+    // most lodErrorPixels; instances whose bounds project under cullPixels across are skipped.
+    float lodErrorPixels{2.0F};
+    float cullPixels{2.0F};
 };
 
 struct RendererConfig {
@@ -304,6 +308,10 @@ struct RendererMetrics {
     // Peak probes per cascade seen in any frame, and frames that dropped probes for lack of room.
     std::array<std::uint32_t, 4> globalIlluminationPeakProbes{};
     std::uint64_t globalIlluminationOverflowFrames{};
+    // Last frame's draw list: instances that passed culling, cluster batches and meshlet draws.
+    std::uint32_t drawListVisibleInstances{};
+    std::uint32_t drawListBatches{};
+    std::uint32_t drawListDraws{};
     std::vector<double> transparentMilliseconds;
     std::vector<double> exposureMilliseconds;
     std::vector<double> smaaMilliseconds;

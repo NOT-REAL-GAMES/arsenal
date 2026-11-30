@@ -103,25 +103,43 @@ arsenal_add_slang_shader(arsenal_shader_smoke
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/smoke.slang" compute main)
 arsenal_add_slang_shader(arsenal_shader_visibility_mesh
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/visibility.slang" mesh meshMain
-    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/compute_raster_common.slang")
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/compute_raster_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/draw_list_common.slang")
 arsenal_add_slang_shader(arsenal_shader_compute_raster
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/compute_raster.slang" compute main
-    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/compute_raster_common.slang")
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/compute_raster_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/draw_list_common.slang")
+arsenal_add_slang_shader(arsenal_shader_instance_cull
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/instance_cull.slang" compute cullMain
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/draw_list_common.slang")
+arsenal_add_slang_shader(arsenal_shader_draw_expand
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/draw_expand.slang" compute expandMain
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/instance_cull.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/draw_list_common.slang")
+arsenal_add_slang_shader(arsenal_shader_draw_finalize
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/draw_finalize.slang" compute finalizeMain
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/instance_cull.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/draw_list_common.slang")
 arsenal_add_slang_shader(arsenal_shader_raster_classify
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/raster_classify.slang" compute main
-    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/compute_raster_common.slang")
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/compute_raster_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/draw_list_common.slang")
 arsenal_add_slang_shader(arsenal_shader_raster_resolve
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/raster_resolve.slang" fragment fragmentMain
-    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/compute_raster_common.slang")
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/compute_raster_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/draw_list_common.slang")
 arsenal_add_slang_shader(arsenal_shader_raster_resolve_mesh
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/raster_resolve.slang" mesh meshMain
-    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/compute_raster_common.slang")
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/compute_raster_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/draw_list_common.slang")
 arsenal_add_slang_shader(arsenal_shader_visibility_task
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/visibility.slang" amplification taskMain
-    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/compute_raster_common.slang")
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/compute_raster_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/draw_list_common.slang")
 arsenal_add_slang_shader(arsenal_shader_visibility_fragment
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/visibility.slang" fragment fragmentMain
-    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/compute_raster_common.slang")
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/compute_raster_common.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/draw_list_common.slang")
 arsenal_add_slang_shader(arsenal_shader_pbr_compute
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/pbr.slang" compute main
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/shaders/proxima_ggx.slang"
@@ -312,6 +330,9 @@ if(TARGET arsenal_shader_smoke
         arsenal_shader_visibility_fragment
         arsenal_shader_compute_raster
         arsenal_shader_raster_classify
+        arsenal_shader_instance_cull
+        arsenal_shader_draw_expand
+        arsenal_shader_draw_finalize
         arsenal_shader_raster_resolve
         arsenal_shader_raster_resolve_mesh)
     add_dependencies(arsenal

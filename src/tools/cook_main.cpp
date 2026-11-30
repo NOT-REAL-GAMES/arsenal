@@ -9,7 +9,7 @@
 namespace {
 
 void printHelp() {
-    std::cout << "Usage: arsenal_cook <scene.gltf|scene.glb> --output <cache.arsn> "
+    std::cout << "Usage: arsenal_cook <scene.gltf|scene.glb> --output <cache.arse> "
                  "[--force] [--workers N]\n";
 }
 

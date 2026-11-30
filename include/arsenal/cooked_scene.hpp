@@ -11,7 +11,7 @@ inline constexpr std::array<char, 4> kMeshChunkMagic{'A', 'M', 'S', 'H'};
 inline constexpr std::array<char, 4> kTextureChunkMagic{'A', 'T', 'E', 'X'};
 inline constexpr std::array<char, 4> kRayTracingChunkMagic{'A', 'R', 'R', 'T'};
 inline constexpr std::uint32_t kCookedSceneVersion = 5;
-inline constexpr std::uint32_t kCookedMeshVersion = 8;
+inline constexpr std::uint32_t kCookedMeshVersion = 9;
 inline constexpr std::uint32_t kCookedTextureVersion = 3;
 inline constexpr std::uint32_t kCookedRayTracingVersion = 1;
 inline constexpr std::uint32_t kInvalidMaterial = ~std::uint32_t{};
@@ -144,6 +144,9 @@ struct CookedInstance {
     std::uint32_t meshletCount{};
     std::uint32_t flags{};
 };
+
+// CookedInstance::flags: placed by EXT_mesh_gpu_instancing, so absent from the static draw list.
+inline constexpr std::uint32_t kCookedInstanceGpuInstanced = 1U;
 
 struct CookedDraw {
     std::uint32_t instanceIndex{};

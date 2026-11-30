@@ -468,6 +468,9 @@ int main(int argc, char** argv) {
                                                                         : "hybrid")
                << "\", \"trianglePixels\": " << config.raster.trianglePixels
                << ", \"clusterPixels\": " << config.raster.clusterPixels << "},\n"
+               << "  \"drawList\": {\"visibleInstances\": " << metrics.drawListVisibleInstances
+               << ", \"batches\": " << metrics.drawListBatches << ", \"draws\": " << metrics.drawListDraws
+               << "},\n"
                << "  \"exposureEv\": " << metrics.exposureEv << ",\n"
                << "  \"environmentCacheHit\": " << (metrics.environmentCacheHit ? "true" : "false") << ",\n"
                << "  \"shadowRayCount\": " << metrics.shadowRayCount << ",\n"

@@ -251,7 +251,7 @@ void main(uint threadIndex: SV_GroupIndex, uint3 groupId: SV_GroupID)
     RasterParameters parameters = loadRasterParameters(pushData.frameConstantsDescriptorIndex);
     // Dispatched indirectly over the compute list raster_classify.slang built.
     ByteAddressBuffer lists = ResourceDescriptorHeap[parameters.drawLists];
-    uint drawIndex = lists.Load<uint>((kRasterListHeaderWords + pushData.meshletCount + groupId.x) * 4u);
+    uint drawIndex = lists.Load<uint>((kRasterListHeaderWords + kRasterListCapacity + groupId.x) * 4u);
     RWStructuredBuffer<uint64_t> visibility = ResourceDescriptorHeap[parameters.visibilityBuffer];
 
     uint primitiveTable = scene.Load<uint>(72u);
@@ -260,9 +260,9 @@ void main(uint threadIndex: SV_GroupIndex, uint3 groupId: SV_GroupID)
     uint meshletVertexTable = scene.Load<uint>(112u);
     uint meshletTriangleTable = scene.Load<uint>(120u);
     uint instanceTable = scene.Load<uint>(152u);
-    uint drawTable = scene.Load<uint>(168u);
-    uint instanceIndex = scene.Load<uint>(drawTable + drawIndex * 8u);
-    uint meshletIndex = scene.Load<uint>(drawTable + drawIndex * 8u + 4u);
+    uint2 draw = loadDraw(pushData.frameConstantsDescriptorIndex, drawIndex);
+    uint instanceIndex = draw.x;
+    uint meshletIndex = draw.y;
     uint instanceAddress = instanceTable + instanceIndex * 64u;
     float4 worldRow0 = rasterLoadFloat4(scene, instanceAddress + 0u);
     float4 worldRow1 = rasterLoadFloat4(scene, instanceAddress + 16u);
