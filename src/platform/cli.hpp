@@ -22,6 +22,7 @@ struct CommandLineOptions {
     bool validation{};
     bool globalIllumination{true};
     RenderScaleConfig scales;
+    RasterConfig raster;
     bool settingsMenu{};
     std::optional<CameraPose> camera;
     bool headless{};

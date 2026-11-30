@@ -70,8 +70,12 @@ struct FrameConstants {
     std::array<std::uint32_t, 4> scaledExtents{};
     // Storage images of the unshadowed sun light and the scaled shadow mask.
     std::array<std::uint32_t, 4> shadowTargets{};
+    // Visibility rasterizer: mode, hybrid cluster size in pixels (float bits), the compute
+    // rasterizer's 64-bit buffer descriptor, unused. compute_raster_common.slang reads byte 240.
+    std::array<std::uint32_t, 4> rasterParameters{};
 };
-static_assert(sizeof(FrameConstants) == 240);
+static_assert(sizeof(FrameConstants) == 256);
+static_assert(offsetof(FrameConstants, rasterParameters) == 240);
 static_assert(offsetof(FrameConstants, giConstants) == 144);
 static_assert(offsetof(FrameConstants, giParameters) == 160);
 static_assert(offsetof(FrameConstants, previousViewProjection) == 16);
@@ -418,6 +422,8 @@ class VulkanContext {
     [[nodiscard]] std::expected<void, RendererError> createSwapchain();
     [[nodiscard]] std::expected<void, RendererError> createGiResources();
     void destroyGiResources();
+    [[nodiscard]] std::expected<void, RendererError> createRasterResources();
+    void destroyRasterResources();
     void destroyOverlayAtlas();
     void recordSplitRadianceCascades(VkCommandBuffer commandBuffer, std::uint32_t frameSlot);
     [[nodiscard]] std::expected<GpuTexture, RendererError>
@@ -482,6 +488,15 @@ class VulkanContext {
     VkShaderEXT visibilityTaskShader_{VK_NULL_HANDLE};
     VkShaderEXT visibilityMeshShader_{VK_NULL_HANDLE};
     VkShaderEXT visibilityFragmentShader_{VK_NULL_HANDLE};
+    VkShaderEXT computeRasterShader_{VK_NULL_HANDLE};
+    VkShaderEXT rasterResolveFragmentShader_{VK_NULL_HANDLE};
+    // The compute rasterizer's per-pixel 64-bit depth | payload buffer, sized to the swapchain and
+    // shared by both frames in flight (queue order plus barriers serialize its use).
+    GiBuffer rasterVisibility_;
+    // Per-frame hardware and compute draw lists (raster_classify.slang), sized for
+    // kRasterListCapacity draws; scenes with more draws stay on the mesh-shader path.
+    GiBuffer rasterDrawLists_;
+    VkShaderEXT rasterClassifyShader_{VK_NULL_HANDLE};
     VkShaderEXT pbrComputeShader_{VK_NULL_HANDLE};
     VkShaderEXT transparentSortShader_{VK_NULL_HANDLE};
     VkShaderEXT forwardTaskShader_{VK_NULL_HANDLE};

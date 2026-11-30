@@ -130,6 +130,17 @@ struct CameraPose {
     float pitchRadians{};
 };
 
+// Which rasterizer builds the visibility buffer. Mesh: task/mesh shaders for every draw. Compute:
+// a compute rasterizer (64-bit atomics) for every opaque draw, mesh shaders only for alpha-tested
+// ones. Hybrid: compute only for draws whose bounds project below clusterPixels, as Nanite splits
+// small triangles to software rasterization.
+enum class RasterMode : std::uint8_t { Mesh, Compute, Hybrid };
+
+struct RasterConfig {
+    RasterMode mode{RasterMode::Mesh};
+    float clusterPixels{64.0F};
+};
+
 struct RendererConfig {
     Extent2D outputExtent{};
     // Starts in free-look at this pose instead of orbiting the scene.
@@ -147,6 +158,7 @@ struct RendererConfig {
     ReflectionConfig reflections;
     GlobalIlluminationConfig globalIllumination;
     RenderScaleConfig scales;
+    RasterConfig raster;
     AssetStreamingConfig streaming;
 };
 

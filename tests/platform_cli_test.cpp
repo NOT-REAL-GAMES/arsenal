@@ -84,3 +84,25 @@ TEST_CASE("renderer CLI sets per-effect resolution scales", "[cli]") {
                         .has_value());
     }
 }
+
+TEST_CASE("renderer CLI selects the visibility rasterizer", "[cli]") {
+    const char* defaults[] = {"arsenal"};
+    auto mesh = arsenal::platform::parseCommandLine(1, const_cast<char**>(defaults));
+    REQUIRE(mesh.has_value());
+    CHECK(mesh->raster.mode == arsenal::RasterMode::Mesh);
+
+    const char* arguments[] = {"arsenal", "--raster", "hybrid", "--raster-cluster-pixels", "48"};
+    auto hybrid = arsenal::platform::parseCommandLine(static_cast<int>(std::size(arguments)),
+                                                      const_cast<char**>(arguments));
+    REQUIRE(hybrid.has_value());
+    CHECK(hybrid->raster.mode == arsenal::RasterMode::Hybrid);
+    CHECK(hybrid->raster.clusterPixels == 48.0F);
+
+    const char* unknown[] = {"arsenal", "--raster", "software"};
+    CHECK_FALSE(arsenal::platform::parseCommandLine(static_cast<int>(std::size(unknown)),
+                                                    const_cast<char**>(unknown))
+                    .has_value());
+    const char* zero[] = {"arsenal", "--raster-cluster-pixels", "0"};
+    CHECK_FALSE(arsenal::platform::parseCommandLine(static_cast<int>(std::size(zero)), const_cast<char**>(zero))
+                    .has_value());
+}

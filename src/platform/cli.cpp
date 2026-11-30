@@ -76,6 +76,29 @@ std::expected<CommandLineOptions, std::string> parseCommandLine(int argc, char**
                            : argument == "--shadow-scale"   ? options.scales.shadows
                                                             : options.scales.refraction;
             scale = *value;
+        } else if (argument == "--raster") {
+            const auto value = requireValue(argument);
+            if (!value) {
+                return std::unexpected(value.error());
+            }
+            if (*value == "mesh") {
+                options.raster.mode = RasterMode::Mesh;
+            } else if (*value == "compute") {
+                options.raster.mode = RasterMode::Compute;
+            } else if (*value == "hybrid") {
+                options.raster.mode = RasterMode::Hybrid;
+            } else {
+                return std::unexpected("--raster expects mesh, compute, or hybrid");
+            }
+        } else if (argument == "--raster-cluster-pixels") {
+            const auto value = requireFloat(argument);
+            if (!value) {
+                return std::unexpected(value.error());
+            }
+            if (*value <= 0.0F) {
+                return std::unexpected("--raster-cluster-pixels must be positive");
+            }
+            options.raster.clusterPixels = *value;
         } else if (argument == "--settings") {
             options.settingsMenu = true;
         } else if (argument == "--no-gi") {
@@ -181,6 +204,11 @@ Usage: arsenal [options]
   --shadow-scale S        Sun shadow ray resolution (default 1)
   --refraction-scale S    Resolution of the scene refraction samples (default 0.25)
                           All four can also be changed in the settings menu (F3).
+  --raster mesh|compute|hybrid
+                          Visibility rasterizer: mesh shaders (default), a compute
+                          rasterizer for opaque draws, or compute for small clusters only
+  --raster-cluster-pixels N
+                          Hybrid: clusters under N pixels across use compute (default 64)
   --settings              Start with the settings menu open
   --camera x,y,z,yaw,pitch Start in free-look at a pose (degrees; printed on exit)
   --hdr auto|off|on       Select presentation color mode

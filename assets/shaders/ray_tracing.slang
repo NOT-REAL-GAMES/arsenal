@@ -65,6 +65,9 @@ struct FrameConstants
     // Scaled sun shadows: x unshadowed sun light (RGBA16F), y visibility mask (R32F) storage
     // images, zw unused.
     uint4 shadowTargets;
+    // Visibility rasterizer (compute_raster_common.slang): x mode, y hybrid cluster size in
+    // pixels (float bits), z the compute rasterizer's 64-bit buffer, w unused.
+    uint4 rasterParameters;
 };
 
 uint2 unpackExtent(uint packed)

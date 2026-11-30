@@ -141,6 +141,7 @@ int main(int argc, char** argv) {
     config.globalIllumination.splitRadianceCascades = options->globalIllumination;
     config.initialCamera = options->camera;
     config.scales = options->scales;
+    config.raster = options->raster;
     config.hdr = options->hdr;
     config.environment.path = options->environment;
     config.environment.intensity = options->environmentIntensity;
@@ -461,6 +462,11 @@ int main(int argc, char** argv) {
                << "  \"frames\": " << renderedFrames << ",\n"
                << "  \"targetFrameMilliseconds\": " << config.targetFrameMilliseconds << ",\n"
                << "  \"renderScale\": " << metrics.renderScale << ",\n"
+               << "  \"raster\": {\"mode\": \""
+               << (config.raster.mode == arsenal::RasterMode::Mesh      ? "mesh"
+                   : config.raster.mode == arsenal::RasterMode::Compute ? "compute"
+                                                                        : "hybrid")
+               << "\", \"clusterPixels\": " << config.raster.clusterPixels << "},\n"
                << "  \"exposureEv\": " << metrics.exposureEv << ",\n"
                << "  \"environmentCacheHit\": " << (metrics.environmentCacheHit ? "true" : "false") << ",\n"
                << "  \"shadowRayCount\": " << metrics.shadowRayCount << ",\n"
@@ -481,6 +487,7 @@ int main(int argc, char** argv) {
                << "    \"timeToResidentMilliseconds\": " << metrics.timeToResidentMilliseconds << "\n"
                << "  },\n"
                << "  \"gpuPassMilliseconds\": {\n"
+               << "    \"visibilityP50\": " << percentile(metrics.visibilityMilliseconds, 0.50) << ",\n"
                << "    \"visibilityP95\": " << percentile(metrics.visibilityMilliseconds, 0.95) << ",\n"
                << "    \"pbrAndRayShadowP95\": " << percentile(metrics.pbrShadowMilliseconds, 0.95) << ",\n"
                << "    \"rayTracedReflectionsP95\": " << percentile(metrics.reflectionMilliseconds, 0.95) << ",\n"

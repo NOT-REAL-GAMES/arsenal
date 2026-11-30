@@ -1,3 +1,5 @@
+#include "compute_raster_common.slang"
+
 struct VisibilityVertex
 {
     float4 position : SV_Position;
@@ -61,6 +63,16 @@ void taskMain(uint threadIndex : SV_GroupIndex)
     if (threadIndex == 0)
     {
         uint meshletCount = pushData.renderScene != 0 ? pushData.meshletCount : 1;
+        if (pushData.renderScene != 0)
+        {
+            // Compute and hybrid modes draw only the hardware list raster_classify.slang built.
+            RasterParameters raster = loadRasterParameters(pushData.frameConstantsDescriptorIndex);
+            if (raster.mode != kRasterModeMesh)
+            {
+                ByteAddressBuffer lists = ResourceDescriptorHeap[raster.drawLists];
+                meshletCount = lists.Load<uint>(12u);
+            }
+        }
         DispatchMesh(meshletCount, 1, 1, payload);
     }
 }
@@ -130,7 +142,14 @@ void meshMain(
     uint meshletTriangleTable = scene.Load<uint>(120);
     uint instanceTable = scene.Load<uint>(152);
     uint drawTable = scene.Load<uint>(168);
-    uint drawAddress = drawTable + groupId.x * 8u;
+    uint drawIndex = groupId.x;
+    RasterParameters raster = loadRasterParameters(pushData.frameConstantsDescriptorIndex);
+    if (raster.mode != kRasterModeMesh)
+    {
+        ByteAddressBuffer lists = ResourceDescriptorHeap[raster.drawLists];
+        drawIndex = lists.Load<uint>((kRasterListHeaderWords + groupId.x) * 4u);
+    }
+    uint drawAddress = drawTable + drawIndex * 8u;
     uint instanceIndex = scene.Load<uint>(drawAddress + 0u);
     uint meshletIndex = scene.Load<uint>(drawAddress + 4u);
     uint instanceAddress = instanceTable + instanceIndex * 64u;
