@@ -26,26 +26,35 @@ static const uint kRasterMaxDraws = 1u << (32u - kRasterTriangleBits);
 struct RasterParameters
 {
     uint mode;
+    // Hybrid: a cluster goes to compute when its estimated triangle size is under trianglePixels
+    // (pixels of area) and its bounding sphere spans fewer than clusterPixels.
     float clusterPixels;
     uint visibilityBuffer;
-    // Draw lists written by raster_classify.slang each frame (uint words): [0..2] the compute
-    // rasterizer's indirect dispatch (count, 1, 1), [3] the hardware draw count, then the
-    // hardware draw indices from word 4 and the compute ones from word 4 + drawCount.
+    // Draw lists written by raster_classify.slang each frame (uint words, see kRasterList*): the
+    // compute rasterizer's indirect dispatch, the hardware draw count, the resolve pass's indirect
+    // mesh draw, then the hardware draw indices from word kRasterListHeaderWords and the compute
+    // ones after drawCount more words.
     uint drawLists;
+    float trianglePixels;
 };
 
-static const uint kRasterListHeaderWords = 4u;
+static const uint kRasterListComputeDispatch = 0u; // x, y, z
+static const uint kRasterListHardwareCount = 3u;
+static const uint kRasterListResolveDraw = 4u;     // x, y, z: x = 1 when the compute list is non-empty
+static const uint kRasterListHeaderWords = 8u;
 
-// FrameConstants.rasterParameters sits at byte 240 (see vulkan_context.hpp).
+// FrameConstants.rasterParameters sits at byte 240 and rasterParameters2 at 256 (vulkan_context.hpp).
 RasterParameters loadRasterParameters(uint frameConstantsDescriptorIndex)
 {
     ByteAddressBuffer constants = ResourceDescriptorHeap[frameConstantsDescriptorIndex];
     uint4 packed = constants.Load<uint4>(240u);
+    uint4 packed2 = constants.Load<uint4>(256u);
     RasterParameters parameters;
     parameters.mode = packed.x;
     parameters.clusterPixels = asfloat(packed.y);
     parameters.visibilityBuffer = packed.z;
     parameters.drawLists = packed.w;
+    parameters.trianglePixels = asfloat(packed2.x);
     return parameters;
 }
 
@@ -117,7 +126,12 @@ uint classifyDraw(ByteAddressBuffer scene, uint drawIndex, RasterParameters para
         return kDrawHardware;
     }
     float diameterPixels = worldRadius * float(outputHeight) / (distance * tanHalfFov);
-    return diameterPixels < parameters.clusterPixels ? kDrawCompute : kDrawHardware;
+    // The cluster's projected disc shared among its triangles: about the screen area each covers
+    // (an overestimate for curved or edge-on clusters, which keeps big triangles on hardware).
+    uint triangleCount = max(scene.Load<uint>(meshletAddress + 20u), 1u);
+    float trianglePixels = 0.785398 * diameterPixels * diameterPixels / float(triangleCount);
+    return diameterPixels < parameters.clusterPixels && trianglePixels < parameters.trianglePixels ? kDrawCompute
+                                                                                                    : kDrawHardware;
 }
 
 #endif

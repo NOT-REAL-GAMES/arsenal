@@ -55,7 +55,7 @@ constexpr std::array<const char*, 14> kRequiredDeviceExtensions{
 
 constexpr std::size_t kMaximumMetricSamples = 16'384;
 constexpr std::uint32_t kFrameTimestampCount = 9;
-// Draws the compute/hybrid rasterizer's lists can hold (2 x 4 bytes each, plus a 16-byte header).
+// Draws the compute/hybrid rasterizer's lists can hold (2 x 4 bytes each, plus a 32-byte header).
 constexpr std::uint32_t kRasterListCapacity = 1U << 22U;
 constexpr std::uint32_t kOpaqueCopyMipLevels = 7;
 constexpr std::uint32_t kOverlayQuadCapacity = 16384;
@@ -1515,6 +1515,12 @@ VulkanContext::createSmokeShader(const RendererCapabilities& capabilities) {
         !result) {
         return result;
     }
+    if (auto result = createShader(
+            "raster_resolve.mesh.spv", "main", VK_SHADER_STAGE_MESH_BIT_EXT, VK_SHADER_STAGE_FRAGMENT_BIT,
+            kHeapShader | VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT, rasterResolveMeshShader_);
+        !result) {
+        return result;
+    }
     if (auto result = createShader("raster_resolve.fragment.spv", "main", VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                                    kHeapShader, rasterResolveFragmentShader_);
         !result) {
@@ -2631,6 +2637,7 @@ std::expected<void, RendererError> VulkanContext::createRasterResources() {
                                              resultMessage("compute rasterizer visibility buffer", result)});
     }
     rasterVisibility_.size = size;
+    rasterVisibilityCleared_ = false;
     nameObject(device_, VK_OBJECT_TYPE_BUFFER, rasterVisibility_.buffer, "Compute raster 64-bit visibility");
     auto descriptor =
         uploadBufferDescriptor(rasterVisibility_.buffer, size, "Upload compute raster visibility descriptor");
@@ -2640,7 +2647,7 @@ std::expected<void, RendererError> VulkanContext::createRasterResources() {
     rasterVisibility_.descriptor = descriptor->first;
     rasterVisibility_.descriptorIndex = descriptor->second;
 
-    const VkDeviceSize listSize = (4ULL + 2ULL * kRasterListCapacity) * sizeof(std::uint32_t);
+    const VkDeviceSize listSize = (8ULL + 2ULL * kRasterListCapacity) * sizeof(std::uint32_t);
     bufferInfo.size = listSize;
     bufferInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
                        VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
@@ -3377,6 +3384,8 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
                                    reflectionSampleOffset};
         constants.shadowTargets = {targets.sunDirect.storageDescriptorIndex,
                                    targets.shadowMask.storageDescriptorIndex, 0U, 0U};
+        constants.rasterParameters2 = {std::bit_cast<std::uint32_t>(config_.raster.trianglePixels), 0U, 0U,
+                                       0U};
         constants.rasterParameters = {computeRaster ? static_cast<std::uint32_t>(config_.raster.mode) : 0U,
                                       std::bit_cast<std::uint32_t>(config_.raster.clusterPixels),
                                       rasterVisibility_.descriptorIndex, rasterDrawLists_.descriptorIndex};
@@ -3503,70 +3512,76 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
 
     if (computeRaster) {
         beginLabel(frame.commandBuffer, "Compute rasterizer", {0.20F, 0.35F, 0.95F, 1.0F});
-        // Last frame's task/mesh shaders, compute rasterizer and resolve read these buffers; reset
-        // them, bin this frame's draws, then rasterize the compute list with 64-bit atomic max.
-        std::array<VkBufferMemoryBarrier2, 2> toClear{};
-        for (VkBufferMemoryBarrier2& barrier : toClear) {
-            barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
-            barrier.srcStageMask =
-                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT |
-                VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
-                VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
-            barrier.srcAccessMask =
-                VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
-            barrier.dstStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
-            barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        // The 64-bit buffer starts cleared and the resolve pass clears what it consumes, so only
+        // the list header needs resetting each frame. Then bin this frame's draws and rasterize
+        // the compute list with 64-bit atomic max.
+        constexpr VkPipelineStageFlags2 kListReaders =
+            VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT |
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+        const auto bufferBarrier = [](VkBuffer buffer, VkPipelineStageFlags2 srcStage,
+                                      VkAccessFlags2 srcAccess, VkPipelineStageFlags2 dstStage,
+                                      VkAccessFlags2 dstAccess) {
+            VkBufferMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
+            barrier.srcStageMask = srcStage;
+            barrier.srcAccessMask = srcAccess;
+            barrier.dstStageMask = dstStage;
+            barrier.dstAccessMask = dstAccess;
             barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            barrier.buffer = buffer;
             barrier.offset = 0;
             barrier.size = VK_WHOLE_SIZE;
+            return barrier;
+        };
+        const auto submitBarriers = [&](std::span<const VkBufferMemoryBarrier2> barriers) {
+            VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            dependency.bufferMemoryBarrierCount = static_cast<std::uint32_t>(barriers.size());
+            dependency.pBufferMemoryBarriers = barriers.data();
+            vkCmdPipelineBarrier2(frame.commandBuffer, &dependency);
+        };
+        constexpr VkAccessFlags2 kStorageReadWrite =
+            VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        if (!rasterVisibilityCleared_) {
+            submitBarriers(
+                std::array{bufferBarrier(rasterVisibility_.buffer, VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
+                                         VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT)});
+            vkCmdFillBuffer(frame.commandBuffer, rasterVisibility_.buffer, 0, VK_WHOLE_SIZE, 0);
+            submitBarriers(std::array{bufferBarrier(
+                rasterVisibility_.buffer, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, kStorageReadWrite)});
+            rasterVisibilityCleared_ = true;
         }
-        toClear[0].buffer = rasterVisibility_.buffer;
-        toClear[1].buffer = rasterDrawLists_.buffer;
-        VkDependencyInfo clearDependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-        clearDependency.bufferMemoryBarrierCount = static_cast<std::uint32_t>(toClear.size());
-        clearDependency.pBufferMemoryBarriers = toClear.data();
-        vkCmdPipelineBarrier2(frame.commandBuffer, &clearDependency);
-        vkCmdFillBuffer(frame.commandBuffer, rasterVisibility_.buffer, 0, VK_WHOLE_SIZE, 0);
-        constexpr std::array<std::uint32_t, 4> kListHeader{0U, 1U, 1U, 0U};
+        submitBarriers(std::array{
+            bufferBarrier(rasterDrawLists_.buffer, kListReaders,
+                          VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                              VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+                          VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT)});
+        // Compute dispatch (x, y, z), hardware count, resolve draw (x, y, z), padding.
+        constexpr std::array<std::uint32_t, 8> kListHeader{0U, 1U, 1U, 0U, 0U, 1U, 1U, 0U};
         vkCmdUpdateBuffer(frame.commandBuffer, rasterDrawLists_.buffer, 0, sizeof(kListHeader),
                           kListHeader.data());
-
-        std::array<VkBufferMemoryBarrier2, 2> toClassify = toClear;
-        for (VkBufferMemoryBarrier2& barrier : toClassify) {
-            barrier.srcStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
-            barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-            barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-            barrier.dstAccessMask =
-                VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
-        }
-        clearDependency.pBufferMemoryBarriers = toClassify.data();
-        vkCmdPipelineBarrier2(frame.commandBuffer, &clearDependency);
+        submitBarriers(std::array{bufferBarrier(rasterDrawLists_.buffer, VK_PIPELINE_STAGE_2_COPY_BIT,
+                                                VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, kStorageReadWrite)});
         constexpr VkShaderStageFlagBits kComputeStage = VK_SHADER_STAGE_COMPUTE_BIT;
         vkCmdBindShadersEXT(frame.commandBuffer, 1, &kComputeStage, &rasterClassifyShader_);
         vkCmdDispatch(frame.commandBuffer, (scene.meshletCount + 63U) / 64U, 1, 1);
 
-        VkBufferMemoryBarrier2 listsReady = toClassify[1];
-        listsReady.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-        listsReady.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
-        listsReady.dstStageMask =
-            VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
-            VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT;
-        listsReady.dstAccessMask =
-            VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
-        clearDependency.bufferMemoryBarrierCount = 1;
-        clearDependency.pBufferMemoryBarriers = &listsReady;
-        vkCmdPipelineBarrier2(frame.commandBuffer, &clearDependency);
+        // Last frame's resolve read and cleared the 64-bit buffer in its fragment shader.
+        submitBarriers(std::array{
+            bufferBarrier(rasterDrawLists_.buffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, kStorageReadWrite,
+                          kListReaders, VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | kStorageReadWrite),
+            bufferBarrier(rasterVisibility_.buffer, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                          kStorageReadWrite, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, kStorageReadWrite)});
         vkCmdBindShadersEXT(frame.commandBuffer, 1, &kComputeStage, &computeRasterShader_);
         vkCmdDispatchIndirect(frame.commandBuffer, rasterDrawLists_.buffer, 0);
 
-        VkBufferMemoryBarrier2 toResolve = toClassify[0];
-        toResolve.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-        toResolve.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
-        toResolve.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
-        toResolve.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
-        clearDependency.pBufferMemoryBarriers = &toResolve;
-        vkCmdPipelineBarrier2(frame.commandBuffer, &clearDependency);
+        submitBarriers(std::array{
+            bufferBarrier(rasterVisibility_.buffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, kStorageReadWrite,
+                          VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, kStorageReadWrite),
+            bufferBarrier(rasterDrawLists_.buffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, kStorageReadWrite,
+                          VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT,
+                          VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT)});
         endLabel(frame.commandBuffer);
     }
 
@@ -3661,13 +3676,15 @@ std::expected<void, RendererError> VulkanContext::renderFrame(SceneBinding scene
                         kGraphicsStages.data(), graphicsShaders.data());
     vkCmdDrawMeshTasksEXT(frame.commandBuffer, 1, 1, 1);
     if (computeRaster) {
-        // Full-screen merge of the compute rasterizer's winners (raster_resolve.slang): SV_Depth
-        // with the GREATER test keeps the nearer of the two rasterizers per pixel.
-        const std::array<VkShaderEXT, 4> resolveShaders{VK_NULL_HANDLE, VK_NULL_HANDLE, presentMeshShader_,
-                                                        rasterResolveFragmentShader_};
+        // Merge the compute rasterizer's winners (raster_resolve.slang); drawn indirectly so it is
+        // skipped when the compute list is empty. SV_Depth with the GREATER test
+        // keeps the nearer of the two rasterizers per pixel.
+        const std::array<VkShaderEXT, 4> resolveShaders{
+            VK_NULL_HANDLE, VK_NULL_HANDLE, rasterResolveMeshShader_, rasterResolveFragmentShader_};
         vkCmdBindShadersEXT(frame.commandBuffer, static_cast<std::uint32_t>(kGraphicsStages.size()),
                             kGraphicsStages.data(), resolveShaders.data());
-        vkCmdDrawMeshTasksEXT(frame.commandBuffer, 1, 1, 1);
+        vkCmdDrawMeshTasksIndirectEXT(frame.commandBuffer, rasterDrawLists_.buffer,
+                                      4U * sizeof(std::uint32_t), 1, 3U * sizeof(std::uint32_t));
     }
     vkCmdEndRendering(frame.commandBuffer);
     endLabel(frame.commandBuffer);
@@ -7709,6 +7726,10 @@ void VulkanContext::shutdown() {
         if (computeRasterShader_ != VK_NULL_HANDLE) {
             vkDestroyShaderEXT(device_, computeRasterShader_, nullptr);
             computeRasterShader_ = VK_NULL_HANDLE;
+        }
+        if (rasterResolveMeshShader_ != VK_NULL_HANDLE) {
+            vkDestroyShaderEXT(device_, rasterResolveMeshShader_, nullptr);
+            rasterResolveMeshShader_ = VK_NULL_HANDLE;
         }
         if (rasterClassifyShader_ != VK_NULL_HANDLE) {
             vkDestroyShaderEXT(device_, rasterClassifyShader_, nullptr);

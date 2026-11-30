@@ -91,12 +91,14 @@ TEST_CASE("renderer CLI selects the visibility rasterizer", "[cli]") {
     REQUIRE(mesh.has_value());
     CHECK(mesh->raster.mode == arsenal::RasterMode::Mesh);
 
-    const char* arguments[] = {"arsenal", "--raster", "hybrid", "--raster-cluster-pixels", "48"};
+    const char* arguments[] = {
+        "arsenal", "--raster", "hybrid", "--raster-cluster-pixels", "48", "--raster-triangle-pixels", "2.5"};
     auto hybrid = arsenal::platform::parseCommandLine(static_cast<int>(std::size(arguments)),
                                                       const_cast<char**>(arguments));
     REQUIRE(hybrid.has_value());
     CHECK(hybrid->raster.mode == arsenal::RasterMode::Hybrid);
     CHECK(hybrid->raster.clusterPixels == 48.0F);
+    CHECK(hybrid->raster.trianglePixels == 2.5F);
 
     const char* unknown[] = {"arsenal", "--raster", "software"};
     CHECK_FALSE(arsenal::platform::parseCommandLine(static_cast<int>(std::size(unknown)),
@@ -104,5 +106,9 @@ TEST_CASE("renderer CLI selects the visibility rasterizer", "[cli]") {
                     .has_value());
     const char* zero[] = {"arsenal", "--raster-cluster-pixels", "0"};
     CHECK_FALSE(arsenal::platform::parseCommandLine(static_cast<int>(std::size(zero)), const_cast<char**>(zero))
+                    .has_value());
+    const char* zeroArea[] = {"arsenal", "--raster-triangle-pixels", "0"};
+    CHECK_FALSE(arsenal::platform::parseCommandLine(static_cast<int>(std::size(zeroArea)),
+                                                    const_cast<char**>(zeroArea))
                     .has_value());
 }

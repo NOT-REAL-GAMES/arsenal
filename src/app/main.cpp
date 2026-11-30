@@ -466,7 +466,8 @@ int main(int argc, char** argv) {
                << (config.raster.mode == arsenal::RasterMode::Mesh      ? "mesh"
                    : config.raster.mode == arsenal::RasterMode::Compute ? "compute"
                                                                         : "hybrid")
-               << "\", \"clusterPixels\": " << config.raster.clusterPixels << "},\n"
+               << "\", \"trianglePixels\": " << config.raster.trianglePixels
+               << ", \"clusterPixels\": " << config.raster.clusterPixels << "},\n"
                << "  \"exposureEv\": " << metrics.exposureEv << ",\n"
                << "  \"environmentCacheHit\": " << (metrics.environmentCacheHit ? "true" : "false") << ",\n"
                << "  \"shadowRayCount\": " << metrics.shadowRayCount << ",\n"

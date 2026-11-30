@@ -73,8 +73,10 @@ struct FrameConstants {
     // Visibility rasterizer: mode, hybrid cluster size in pixels (float bits), the compute
     // rasterizer's 64-bit buffer descriptor, unused. compute_raster_common.slang reads byte 240.
     std::array<std::uint32_t, 4> rasterParameters{};
+    // Hybrid triangle-size threshold in pixels (float bits), unused, unused, unused.
+    std::array<std::uint32_t, 4> rasterParameters2{};
 };
-static_assert(sizeof(FrameConstants) == 256);
+static_assert(sizeof(FrameConstants) == 272);
 static_assert(offsetof(FrameConstants, rasterParameters) == 240);
 static_assert(offsetof(FrameConstants, giConstants) == 144);
 static_assert(offsetof(FrameConstants, giParameters) == 160);
@@ -497,6 +499,9 @@ class VulkanContext {
     // kRasterListCapacity draws; scenes with more draws stay on the mesh-shader path.
     GiBuffer rasterDrawLists_;
     VkShaderEXT rasterClassifyShader_{VK_NULL_HANDLE};
+    VkShaderEXT rasterResolveMeshShader_{VK_NULL_HANDLE};
+    // False until the freshly created 64-bit buffer has been zeroed once.
+    bool rasterVisibilityCleared_{};
     VkShaderEXT pbrComputeShader_{VK_NULL_HANDLE};
     VkShaderEXT transparentSortShader_{VK_NULL_HANDLE};
     VkShaderEXT forwardTaskShader_{VK_NULL_HANDLE};

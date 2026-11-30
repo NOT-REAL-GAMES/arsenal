@@ -1,6 +1,6 @@
 // Merges the compute rasterizer's 64-bit depth | payload buffer into the visibility attachments.
-// Drawn as a full-screen triangle (present.slang's mesh shader) inside the visibility pass, after
-// the mesh-shader draws: SV_Depth with the GREATER test keeps whichever rasterizer is nearer, and
+// Drawn full screen inside the visibility pass, after the mesh-shader draws, and only when the
+// compute list is non-empty: SV_Depth with the GREATER test keeps whichever rasterizer is nearer, and
 // the winning pixels get the same visibility IDs and perspective-correct barycentrics the
 // hardware path writes, so compute reconstruction downstream is unchanged.
 
@@ -67,17 +67,38 @@ float4 clipPosition(ByteAddressBuffer scene, uint vertexTable, uint primitiveVer
                   dot(pushData.mvpRow3, world));
 }
 
+struct ResolveVertex
+{
+    float4 position : SV_Position;
+};
+
+// One full-screen triangle, drawn indirectly so the pass costs nothing when compute has no work.
+[shader("mesh")]
+[outputtopology("triangle")]
+[numthreads(1, 1, 1)]
+void meshMain(out vertices ResolveVertex vertices[3], out indices uint3 triangles[1])
+{
+    SetMeshOutputCounts(3, 1);
+    vertices[0].position = float4(-1.0, -1.0, 0.0, 1.0);
+    vertices[1].position = float4(3.0, -1.0, 0.0, 1.0);
+    vertices[2].position = float4(-1.0, 3.0, 0.0, 1.0);
+    triangles[0] = uint3(0, 1, 2);
+}
+
 [shader("fragment")]
 ResolveOutput fragmentMain(float4 position: SV_Position)
 {
     RasterParameters parameters = loadRasterParameters(pushData.frameConstantsDescriptorIndex);
-    StructuredBuffer<uint64_t> buffer = ResourceDescriptorHeap[parameters.visibilityBuffer];
+    RWStructuredBuffer<uint64_t> buffer = ResourceDescriptorHeap[parameters.visibilityBuffer];
     uint2 pixel = uint2(position.xy);
-    uint64_t value = buffer[pixel.y * pushData.outputWidth + pixel.x];
+    uint index = pixel.y * pushData.outputWidth + pixel.x;
+    uint64_t value = buffer[index];
     if (value == 0u)
     {
         discard;
     }
+    // Leave the buffer cleared for next frame, so no separate clear pass is needed.
+    buffer[index] = 0u;
     uint payload = uint(value & 0xffffffffu);
     float depth = asfloat(uint(value >> 32u));
     uint drawIndex = payload >> kRasterTriangleBits;

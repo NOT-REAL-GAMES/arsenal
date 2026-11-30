@@ -70,7 +70,7 @@ void taskMain(uint threadIndex : SV_GroupIndex)
             if (raster.mode != kRasterModeMesh)
             {
                 ByteAddressBuffer lists = ResourceDescriptorHeap[raster.drawLists];
-                meshletCount = lists.Load<uint>(12u);
+                meshletCount = lists.Load<uint>(kRasterListHardwareCount * 4u);
             }
         }
         DispatchMesh(meshletCount, 1, 1, payload);

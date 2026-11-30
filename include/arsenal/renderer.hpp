@@ -138,7 +138,10 @@ enum class RasterMode : std::uint8_t { Mesh, Compute, Hybrid };
 
 struct RasterConfig {
     RasterMode mode{RasterMode::Mesh};
-    float clusterPixels{64.0F};
+    // Hybrid sends a cluster to compute when its triangles average under trianglePixels of screen
+    // area and its bounds span under clusterPixels.
+    float trianglePixels{4.0F};
+    float clusterPixels{128.0F};
 };
 
 struct RendererConfig {

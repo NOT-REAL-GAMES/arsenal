@@ -57,9 +57,11 @@ foreground loads use a 64 MiB budget and automatically fall back to 8 MiB per ba
 Standalone caches from older versions fail with a version diagnostic; source glTF/GLB inputs recook.
 
 `--raster compute|hybrid` builds the visibility buffer with a compute rasterizer ported from
-Sunshaft (64-bit atomic depth | payload, merged into the visibility attachments). Hybrid sends
-only clusters smaller than `--raster-cluster-pixels` (default 64) to compute, as Nanite does, and
-keeps large ones on mesh shaders; the default `mesh` path is unchanged.
+Sunshaft (64-bit atomic depth | payload, merged into the visibility attachments). Hybrid picks per
+cluster each frame, as Nanite does: clusters whose triangles average under
+`--raster-triangle-pixels` of screen area (default 4) go to compute, the rest stay on mesh shaders,
+so a dense model and a low-poly level in one scene each get the rasterizer that suits them. The
+default `mesh` path is unchanged.
 `scripts/make_dense_spheres.py` generates the 33-million-triangle test scene used to compare them.
 
 Use F1 for the post-shading wireframe overlay and F2 to hide the environment background while

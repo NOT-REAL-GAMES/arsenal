@@ -90,6 +90,15 @@ std::expected<CommandLineOptions, std::string> parseCommandLine(int argc, char**
             } else {
                 return std::unexpected("--raster expects mesh, compute, or hybrid");
             }
+        } else if (argument == "--raster-triangle-pixels") {
+            const auto value = requireFloat(argument);
+            if (!value) {
+                return std::unexpected(value.error());
+            }
+            if (*value <= 0.0F) {
+                return std::unexpected("--raster-triangle-pixels must be positive");
+            }
+            options.raster.trianglePixels = *value;
         } else if (argument == "--raster-cluster-pixels") {
             const auto value = requireFloat(argument);
             if (!value) {
@@ -207,8 +216,11 @@ Usage: arsenal [options]
   --raster mesh|compute|hybrid
                           Visibility rasterizer: mesh shaders (default), a compute
                           rasterizer for opaque draws, or compute for small clusters only
+  --raster-triangle-pixels A
+                          Hybrid: clusters whose triangles average under A pixels of
+                          area use compute (default 4)
   --raster-cluster-pixels N
-                          Hybrid: clusters under N pixels across use compute (default 64)
+                          Hybrid: only clusters under N pixels across use compute (default 128)
   --settings              Start with the settings menu open
   --camera x,y,z,yaw,pitch Start in free-look at a pose (degrees; printed on exit)
   --hdr auto|off|on       Select presentation color mode

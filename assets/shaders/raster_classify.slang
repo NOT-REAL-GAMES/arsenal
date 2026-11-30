@@ -64,9 +64,14 @@ void main(uint3 threadId: SV_DispatchThreadID)
     if (WaveIsFirstLane())
     {
         if (hardwareCount != 0u)
-            lists.InterlockedAdd(12u, hardwareCount, hardwareBase);
+            lists.InterlockedAdd(kRasterListHardwareCount * 4u, hardwareCount, hardwareBase);
         if (computeCount != 0u)
-            lists.InterlockedAdd(0u, computeCount, computeBase);
+        {
+            lists.InterlockedAdd(kRasterListComputeDispatch * 4u, computeCount, computeBase);
+            // Enables the resolve pass's indirect draw.
+            if (computeBase == 0u)
+                lists.Store(kRasterListResolveDraw * 4u, 1u);
+        }
     }
     hardwareBase = WaveReadLaneFirst(hardwareBase);
     computeBase = WaveReadLaneFirst(computeBase);

@@ -68,6 +68,8 @@ struct FrameConstants
     // Visibility rasterizer (compute_raster_common.slang): x mode, y hybrid cluster size in
     // pixels (float bits), z the compute rasterizer's 64-bit buffer, w unused.
     uint4 rasterParameters;
+    // x: hybrid triangle-size threshold in pixels (float bits), yzw unused.
+    uint4 rasterParameters2;
 };
 
 uint2 unpackExtent(uint packed)
